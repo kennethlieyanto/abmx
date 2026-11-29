@@ -1,5 +1,5 @@
 ---
-title: Gmail
+title: Google Cloud Gmail Setup
 description: The one-time Google Cloud setup, the OAuth flow (including headless servers), and what abmx asks Gmail for.
 ---
 
@@ -14,13 +14,18 @@ never scans or classifies the rest of the mailbox.
 3. **Configure the OAuth consent screen** (APIs & Services → OAuth consent screen):
    - User type: **External**.
    - Add your own Google account under **Test users**.
-   - While the app is in "Testing", refresh tokens expire after 7 days. For a
-     personal tool, either re-run `abmx auth login` weekly or publish the app
-     (Publishing status → Publish app). Publishing an app that only uses
-     `gmail.readonly` does not require Google verification for personal use, but
-     the consent screen will show an "unverified app" warning.
+
+:::caution
+While the app is in "Testing", refresh tokens expire after 7 days. For a
+personal tool, it is recomended that you publish the app
+(Publishing status → Publish app). Publishing an app that only uses
+`gmail.readonly` does not require Google verification for personal use, but
+the consent screen will show an "unverified app" warning. This is expected as `abmx` will need to read the email to turn it into a structured output before sending it to Actual Budget server
+:::
+
 4. **Create credentials** — APIs & Services → Credentials → Create credentials →
    OAuth client ID → **Desktop app**.
+
 5. Point abmx at the downloaded JSON:
 
 ```bash
@@ -36,11 +41,17 @@ abmx setup
 credentials_file = "gmail-client.json"
 ```
 
-`credentials_file` is authoritative for `client_id`; an explicit `client_id`
-still wins if both are present. The secret follows the usual precedence:
-`ABMX_GMAIL_CLIENT_SECRET` → `client_secret` → `client_secret_file` →
-the JSON file. Prefer the environment or a `client_secret_file` over pasting a
-secret into `abmx.toml`.
+Non-interactively, with an existing config:
+
+```bash
+abmx auth import --file ~/Downloads/client_secret_....apps.googleusercontent.com.json
+```
+
+`abmx auth import` accepts Google's client JSON as well as an `abmx auth
+export` bundle. It copies the client to `<config dir>/gmail-client.json`
+(mode `0600`), sets `[fetch.gmail].credentials_file`, and prints the next step:
+`abmx auth login`. Pass `--force` to replace an existing client file or a
+`credentials_file` that points somewhere else.
 
 ## Authorize
 
@@ -61,7 +72,7 @@ Flags: `--no-browser` prints the URL only, `--port N` pins the loopback port,
 ### Headless server (or a browser on another machine)
 
 `abmx auth login` listens on `127.0.0.1` **on the machine running it**. If you
-approve in a browser on a different machine, the redirect goes to *that*
+approve in a browser on a different machine, the redirect goes to _that_
 machine's localhost, where nothing is listening — you get "This site can't be
 reached" even though authorization succeeded.
 
@@ -129,8 +140,11 @@ abmx auth import --file abmx-gmail-auth.json
 ```
 
 `auth import` writes it to the configured token path (default
-`~/.local/state/abmx/gmail-credentials.json`). Alternatively mount the bundle in
-a container and point `[fetch.gmail].token` at it:
+`~/.local/state/abmx/gmail-credentials.json`). It tells the two shapes apart by
+content: a file with a `refresh_token` is installed as the token bundle, while a
+Google client JSON without one is installed as the client and left for
+`abmx auth login`. Alternatively mount the bundle in a container and point
+`[fetch.gmail].token` at it:
 
 ```toml
 [fetch.gmail]
@@ -142,108 +156,3 @@ so a container needs only that one file. Use `--stdout` (or `--out -`) to pipe
 the JSON, and `--force` to overwrite an existing file. The bundle is a
 password-equivalent secret: anyone holding it can read the mailbox until
 `abmx auth logout` revokes the refresh token.
-
-## What abmx asks Gmail for
-
-Scope: `https://www.googleapis.com/auth/gmail.readonly`. Nothing else.
-
-| Call | When |
-| --- | --- |
-| `users.labels.list` | discover labels under `[receipts].prefix` |
-| `users.messages.list?labelIds=…&q=-in:spam -in:trash` | every message under a configured label, fully paginated |
-| `users.messages.get?id=…&format=raw` | each new message |
-
-`format=raw` returns the full RFC 5322 message, which is exactly what the parser
-consumes — no re-encoding, no body extraction in `abmx`.
-
-## The query
-
-There is no sender query and no history cursor. `abmx` lists the account's
-labels, keeps those starting with the configured prefix, and asks for every
-message under each managed one:
-
-```text
-labelIds=<label id>  q=-in:spam -in:trash
-```
-
-- Only labels with an entry in `[receipts.accounts]` are fetched. A label under
-  the prefix with no entry is unmanaged: `sync` leaves it alone, and `[receipts].ignore`
-  records an explicit "no" from `abmx setup`. `abmx status` reports an unmanaged
-  label as a failure until it is mapped or ignored.
-- A message carrying two managed `receipt/*` labels is an error; the routing is
-  ambiguous.
-- `[receipts].since` adds Gmail's `after:` filter to the sync query. Without it
-  there is no date bound, so every labelled message is fetched and parsed.
-  `abmx samples` is the exception: it uses a label search without the window,
-  so authoring evidence is unaffected.
-- `--limit N` caps the number of **unseen** messages fetched in one run; it is
-  useful for a smoke test, not as a long-term window.
-- Full pagination is used. If `max_messages` is exceeded by the unseen set, the
-  run fails rather than truncating.
-- The state database filters already-delivered messages before raw bodies are
-  downloaded, so mail labeled late is still picked up but old mail is not
-  re-fetched.
-
-## Labels for parser authoring
-
-Labels are the routing identity, not a hint. The user applies exactly one
-`receipt/<id>` label to tracked mail (a Gmail filter is the usual way), and
-`[receipts.accounts]` maps the parser id to a ledger account.
-
-```bash
-abmx receipt samples --label receipt/example-qris
-```
-
-`abmx receipt samples` downloads up to three messages per non-ignored label into
-`$XDG_CONFIG_HOME/abmx/samples/receipts/<parser-id>/` with `0600` permissions and
-writes `manifest.json`. It never parses, never needs a parser, and never touches the
-state database. Fewer than three samples is a warning; if the samples are
-different templates the label is reported as `mixed_shapes`; fix the
-label/filter instead of splitting the parser.
-
-See [Authoring parsers](/guides/authoring/) for the full loop.
-
-## Revoking access
-
-```bash
-abmx auth logout              # revoke at Google, then delete the local file
-abmx auth logout --no-revoke  # delete the local file only
-```
-
-The default revokes the refresh token at Google first, so a copy of the
-credential file — a backup, an old machine, an image layer — stops working.
-Revocation is per-token: other machines that authorized separately keep working.
-
-If revocation fails (offline, DNS), the local file is still removed, the command
-exits `0`, and it prints a warning with the manual URL:
-<https://myaccount.google.com/permissions>.
-
-`auth logout` does **not** touch sync state. Delivered messages stay recorded,
-so the next sync continues where it left off. Use `abmx reset` if you also want
-it to re-fetch everything.
-
-## Troubleshooting
-
-| Symptom | Cause | Fix |
-| --- | --- | --- |
-| `gmail: not authorized` | no credentials file | `abmx auth login` |
-| `invalid_grant` on refresh | token expired (testing app) or revoked | re-run `abmx auth login` |
-| `403 … insufficient authentication scopes` | wrong scope on the token | revoke at <https://myaccount.google.com/permissions>, re-authorize |
-| `no refresh token returned` | Google only returns one on the first consent | remove app access, re-authorize (the flow already sends `prompt=consent`) |
-| browser shows "This site can't be reached" after approving | the redirect's `127.0.0.1` is the browser's machine, not the CLI's | abmx falls back to the paste flow when it cannot open a browser; force it with `abmx auth login --manual`, then paste the URL from the address bar |
-| `state mismatch` | the pasted URL came from a different run | re-run `--manual` and paste the URL from that same run |
-| nothing found | no messages under the mapped labels | check the gmailctl filter, then `abmx status` |
-| old mail is downloaded again | the state database was removed or reset | expected after `abmx reset`; dedupe keeps the ledger intact |
-
-## Verifying without Gmail
-
-You do not need OAuth to test the pipeline. Save a few real `.eml` files (or
-export them) and run against those — same parser, same policy, same plan:
-
-```bash
-abmx receipt sync --dry-run --from-dir ./saved-emails --label "receipt/<id>"
-```
-
-With a flat directory, `--label` is required unless exactly one parser is
-configured. See [CLI reference](/start/cli/#stdout-is-data-stderr-is-diagnostics)
-for the other offline flags.

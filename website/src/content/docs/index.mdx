@@ -6,20 +6,22 @@ editUrl: false
 lastUpdated: false
 hero:
   title: abmx
-  tagline: Bank email in, ledger transactions out.
+  tagline: Turn receipts and statements from your bank to Actual Budget transactions. No matter what your statements or receipt email looks like.
 ---
 
 import { LinkButton } from '@astrojs/starlight/components';
 
 <div class="home-intro">
 
-`abmx` turns Gmail-labelled bank mail into Actual Budget transactions. A Gmail
-label selects the parser, the parser extracts the date, amount, and payee, and
-your account map sends the row to the right ledger account.
+`abmx` turns your receipts and statements you receive from your bank and turns it into a 
+[structured output](reference/transaction/), 
+`abmx` will also help you transfer these transaction to your Actual Budget server to the correct account.
 
-Parsers are plain Rhai scripts under `~/.config/abmx/parsers/`, so you can teach
-abmx a new bank without rebuilding it. Anything a parser cannot prove stays out
-of the ledger and is reported as a broken label instead of guessed.
+Parser are written in rhai script, this way you can teach abmx to write a new parser. 
+`abmx` can help you pull your existing statements and receipts, 
+[feed it into your LLMs of choice](guides/authoring-receipts/#2-skill), 
+and it will produce a [parser spec](reference/parser-spec/),
+which means LLMs are used once to infer a parser spec, every next receipt is parsed heurestically. 
 
 <div class="home-actions">
   <LinkButton href="/abmx/start/quickstart/" icon="right-arrow">Quickstart</LinkButton>

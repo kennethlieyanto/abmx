@@ -1,0 +1,123 @@
+---
+title: Quickstart
+description: From a fresh install to imported transactions in four commands.
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+At the current stage, `abmx` is tightly integrated with gmail only. 
+`abmx` requires you to have gmail rule so that every receipt and statement is correctly labelled.
+
+The guide assumes that you are familiar with [Actual Budget](https://actualbudget.org/) and you already have Actual Budget server running.
+
+## Before you start
+
+- [Actual Budget](/guides/actual/) server runnning
+- [Google OAuth Client](/guides/gmail/) to get your data from matching gmail labels to Actual Budget
+- Node 22+ installed, abmx uses the [official Actual Budget API](https://actualbudget.org/docs/api/)
+- [Google Workspace CLI](https://github.com/googleworkspace/cli) & [gmailctl](https://github.com/mbrt/gmailctl) (Optional but highly recomended for one time only organization)
+- LLM model of your choice
+
+### 1. Organizing receipt, statements and creating gmail rule
+
+Best way to do this with as little effort as possbile is to use:
+
+- [Google Workspace CLI](https://github.com/googleworkspace/cli) to organize all existing mail in your inbox
+- [gmailctl](https://github.com/mbrt/gmailctl) to create gmail rule so future receipt and statements is labelled correctly
+
+After both has been setup you can prompt something like this
+
+```
+Organize receipt and bank statements based 
+on corpus format in my email with @gws-gmail 
+skill and create rule for future email, make 
+them labelled like this:
+
+Gmail labels
+│
+├── receipt/
+│   ├── bank1.receipt_type1
+│   ├── bank1.receipt_type2
+│   ├── bank2.receipt_type1
+│   └── bank2.receipt_type2
+│
+└── financial_statements/
+    ├── bank1.statement_type1
+    ├── bank2.statement_type1
+    └── bank2.statement_type2
+```
+
+:::danger
+Mislabelling / mixing receipt that have different format (corpus) might causes abmx to fail or worse not inserting correct data to Actual Budget.
+:::
+
+
+### 2. Install abmx and run setup
+
+<Tabs>
+  <TabItem label="Script">
+    ```bash
+    curl -fsSL https://kennethlieyanto.github.io/abmx/install.sh | sh
+    ```
+  </TabItem>
+  <TabItem label="Nix">
+    ```bash
+    nix profile install github:kennethlieyanto/abmx
+    ```
+  </TabItem>
+</Tabs>
+
+After `abmx` is installed, run the interactive setup. This will run an attended setup that ask about:
+- If you want both *receipt* or *statement* to get synced
+- Ask for you gmail oauth client setup, and do open a browser to authenticate with Google OAuth screen
+- Receipt and statements gmail label prefix so abmx can recognize them
+- History window for the start date when you want `abmx` to start recognizing *receipts* or *statements*
+- Where you actual budget server is located at
+- Ask to map for each label you want to sync and what account it belongs to in Actual Budget
+
+```sh
+abmx setup
+```
+
+:::tip
+`abmx setup` is idempotent, everytime you something changes or you need to configure something, all you need to do is mostly covered by it.
+:::
+
+### 3. Create parsers
+
+
+```bash
+# download 3 most recent receipt and statements
+abmx samples
+
+# install abmx parser authoring skill to ~/.agents/skills/ 
+abmx skill install
+```
+
+Then prompt your agent:
+
+```
+help me create receipt and statement parsers for all my emails, 
+use the abmx parser authoring skill
+```
+
+The agent writes the parser into `~/.config/abmx/parsers/<id>/` with its fixtures
+and verifies it with `abmx parser check --parser <id>`. Check
+[authoring parsers](/guides/authoring/) for the full loop and what abmx skill does.
+
+### 4. Syncing
+
+Once every parser has been configured now you can try
+
+```sh
+abmx sync --dry-run
+```
+after everything looks good and you do want to sync it to Actual Budget, run:
+
+```sh
+abmx sync
+```
+
+## Next steps
+
+If you want abmx to do this automatically abmx doesn't provide a long running server that does this, instead you can use things like systemd timer or cronjobs to do this, if you are deploying to [Docker](/guides/deployment/docker/), [Kubernetes](/guides/deployment/kubernetes/), or [NixOS](/guides/deployment/nixos/), we provide some of the example here.

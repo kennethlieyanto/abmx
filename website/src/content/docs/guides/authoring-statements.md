@@ -1,6 +1,6 @@
 ---
 title: Authoring statement parsers
-description: From a labeled statement PDF to a verified Rhai parser in four steps.
+description: From a labeled statement PDF to a verified Lua parser in four steps.
 ---
 
 ## Before you start
@@ -45,7 +45,7 @@ help me create statement parsers for all my statement emails, use the abmx parse
 
 - `abmx statement dump <one.pdf>` to get the positioned text.
 - `abmx parser init <id> --kind statement` to scaffold the script.
-- Writes `~/.config/abmx/parsers/<id>/parser.rhai`.
+- Writes `~/.config/abmx/parsers/<id>/parser.lua`.
 - Copies the PDFs into `fixtures/`.
 - Runs `abmx statement check --parser <id> -v` until every fixture is strict.
 
@@ -57,14 +57,14 @@ A row without a printed balance is fine. The host walks it and verifies every
 balance the bank did print, which is what makes statements that print a balance
 only on the last row of a date group work:
 
-```rhai
-rows.push(#{
-    date: line.cell(35.0, 88.0),
-    description: line.words(88.0, 380.0),
-    amount: line.money(380.0, 435.0),
-    out: line.cell(435.0, 460.0) == "DB",
-    balance: line.money_any(500.0, 600.0),   // () when empty
-});
+```lua
+rows[#rows + 1] = {
+    date = line:cell(35.0, 88.0),
+    description = line:words(88.0, 380.0),
+    amount = line:money(380.0, 435.0),
+    out = line:cell(435.0, 460.0) == "DB",
+    balance = line:money_any(500.0, 600.0),   -- nil when empty
+}
 ```
 
 ## Wire it

@@ -3,31 +3,33 @@ use std::path::{Path, PathBuf};
 use abmx::authoring;
 
 const PARSER: &str = r#"
-fn meta() {
-    #{
-        bank: "test",
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        number: "id",
-        kind: "purchase",
-        labels: ["Amount", "Merchant", "Transaction Date", "Status"],
-        api: 1,
-        version: 1,
+function meta()
+    return {
+        bank = "test",
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        number = "id",
+        kind = "purchase",
+        labels = { "Amount", "Merchant", "Transaction Date", "Status" },
+        api = 2,
+        version = 1,
     }
-}
+end
 
-fn parse_mail(ctx) {
-    let status = ctx.text_in("Status");
-    #{
-        amount: ctx.money_regex_in("Amount", `\d[0-9.,]*`, "id"),
-        occurred_at: ctx.datetime_in("Transaction Date", ["%d %b %Y %H:%M:%S"], "en"),
-        counterparty: ctx.text_in("Merchant"),
-        status: if status == "Successful" { "settled" }
-                else if status == "Failed" { "failed" }
-                else { "unknown" },
+function parse_mail(ctx)
+    local status = ctx:text_in("Status")
+    local mapped = "unknown"
+    if status == "Successful" then mapped = "settled"
+    elseif status == "Failed" then mapped = "failed" end
+
+    return {
+        amount = ctx:money_regex_in("Amount", [=[\d[0-9.,]*]=], "id"),
+        occurred_at = ctx:datetime_in("Transaction Date", { "%d %b %Y %H:%M:%S" }, "en"),
+        counterparty = ctx:text_in("Merchant"),
+        status = mapped,
     }
-}
+end
 "#;
 
 fn email(message_id: &str, amount: &str, status: &str) -> String {
@@ -59,7 +61,7 @@ fn write_sample(dir: &Path, name: &str, message_id: &str, amount: &str, status: 
 #[test]
 fn verify_reports_strict_heuristic_and_unmatched() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("candidate.rhai");
+    let spec = dir.path().join("candidate.lua");
     std::fs::write(&spec, PARSER).unwrap();
 
     let mail = dir.path().join("mail");
@@ -85,7 +87,7 @@ fn verify_reports_strict_heuristic_and_unmatched() {
 #[test]
 fn verify_requires_a_parser_id() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("candidate.rhai");
+    let spec = dir.path().join("candidate.lua");
     std::fs::write(&spec, PARSER).unwrap();
     let mail = dir.path().join("mail");
     write_sample(&mail, "01.eml", "one", "Rp 27.500", "Successful");
@@ -130,7 +132,7 @@ fn the_statement_reference_is_focused() {
     assert!(!text.starts_with("---"));
     assert!(text.contains("abmx statement samples"));
     assert!(text.contains("parse_statement(doc)"));
-    assert!(text.contains("doc.lines()"));
+    assert!(text.contains("doc:lines()"));
     assert!(text.contains("[statements.accounts]"));
     assert!(text.contains("[statements.passwords]"));
     assert!(!text.contains("parse_mail"));

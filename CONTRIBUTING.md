@@ -43,7 +43,7 @@ process.
 - `meta().api` only changes when the host API breaks existing scripts. Do not
   bump it for a new parser.
 - Bump `meta().version` when the script's extraction behaviour changes.
-- One directory per parser: `<corpus>/<id>/parser.rhai`, with samples in
+- One directory per parser: `<corpus>/<id>/parser.lua`, with samples in
   `<corpus>/<id>/fixtures/`. The directory name **is** the parser id.
 - A script returns observations only. Identity, `strict`, and the statement
   arithmetic stay in the host; never move them into a parser.

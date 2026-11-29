@@ -56,19 +56,22 @@ Then set `gmailAuth.existingSecret` and `secrets.existingSecret`.
 
 `abmx` ships **no built-in parser corpus**. Point `parsers.existingConfigMap` at
 a ConfigMap whose **keys are parser ids** and whose **values are that parser's
-`config.toml`**:
+Lua script (`parser.lua`)**:
 
 ```yaml
 data:
   example.card_debit: |
-    spec_version = 2
-    …
+    function meta()
+      return { bank = "example", kind = "purchase", labels = { "Amount" } }
+    end
+    function parse_mail(ctx)
+      return { amount = 1, occurred_at = "2026-01-01" }
+    end
   example.qris_payment: |
-    spec_version = 2
     …
 ```
 
-An init container expands those flat keys into `<id>/config.toml` directories,
+An init container expands those flat keys into `<id>/parser.lua` directories,
 and `ABMX_PARSERS` points at that directory. The image has no fallback corpus,
 so this ConfigMap is the source of truth.
 
@@ -93,7 +96,7 @@ generates both ConfigMaps from plain files in Git.
 | `extraArgs` | `[]` | Appended to `args` |
 | `config.existingConfigMap` | `""` | ConfigMap with a `config.toml` key |
 | `config.data` | `""` | Inline TOML (rendered through `tpl`) |
-| `parsers.existingConfigMap` | `""` | ConfigMap of parser id → `config.toml` |
+| `parsers.existingConfigMap` | `""` | ConfigMap of parser id → `parser.lua` |
 | `parsers.mountPath` | `/etc/abmx/parsers` | Mounted corpus path |
 | `gmailAuth.existingSecret` | `""` | Secret with the exported bundle |
 | `gmailAuth.key` | `gmail-credentials.json` | Secret key |

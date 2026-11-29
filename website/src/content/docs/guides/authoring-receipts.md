@@ -1,6 +1,6 @@
 ---
 title: Authoring receipt parsers
-description: From a labeled email to a verified Rhai parser in four steps.
+description: From a labeled email to a verified Lua parser in four steps.
 ---
 
 ## Before you start
@@ -40,8 +40,8 @@ help me create receipt parsers for all my transaction emails, use the abmx parse
 ## What the agent does
 
 - `abmx dump <one.eml>` to see the block regions.
-- `abmx parser init <id>` to scaffold `parser.rhai` and `fixtures/`.
-- Writes `~/.config/abmx/parsers/<id>/parser.rhai`.
+- `abmx parser init <id>` to scaffold `parser.lua` and `fixtures/`.
+- Writes `~/.config/abmx/parsers/<id>/parser.lua`.
 - Copies the samples into `fixtures/`.
 - Runs `abmx parser check --parser <id> -v` until every fixture is `strict`.
 
@@ -50,28 +50,29 @@ A receipt is done when every sample is `strict` and the amount is non-zero. A
 
 The script only observes the email:
 
-```rhai
-fn meta() {
-    #{
-        bank: "example",
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        number: "id",
-        kind: "purchase",
-        labels: ["Total Payment", "Merchant", "Transaction Date"],
-        api: 1,
-        version: 1,
+```lua
+function meta()
+    return {
+        bank = "example",
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        number = "id",
+        kind = "purchase",
+        labels = { "Total Payment", "Merchant", "Transaction Date" },
+        api = 2,
+        version = 1,
     }
-}
+end
 
-fn parse_mail(ctx) {
-    #{
-        amount: ctx.money_regex_in("Total Payment", `\d[0-9.,]*`, "id"),
-        occurred_at: ctx.datetime_in("Transaction Date", ["%d %b %Y %H:%M:%S"], "id"),
-        counterparty: ctx.text_in("Merchant"),
+---@param ctx AbmxMailCtx
+function parse_mail(ctx)
+    return {
+        amount = ctx:money_regex_in("Total Payment", [=[\d[0-9.,]*]=], "id"),
+        occurred_at = ctx:datetime_in("Transaction Date", { "%d %b %Y %H:%M:%S" }, "id"),
+        counterparty = ctx:text_in("Merchant"),
     }
-}
+end
 ```
 
 ## Wire it

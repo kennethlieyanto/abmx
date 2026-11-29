@@ -19,7 +19,7 @@ abmx-actual = { path = "crates/abmx-actual" }
 abmx-file = { path = "crates/abmx-file" }
 abmx-doc = { path = "crates/abmx-doc" }
 abmx-testkit = { path = "crates/abmx-testkit" }
-rhai = { version = "1.23", default-features = false, features = ["std", "serde", "internals"] }
+mlua = { version = "0.12", default-features = false, features = ["lua54", "vendored", "serde", "send"] }
 
 anyhow = "1"
 base64 = "0.22"

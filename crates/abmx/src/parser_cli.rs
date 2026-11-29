@@ -87,7 +87,7 @@ pub enum ParserCommand {
         parser: Option<String>,
     },
 
-    /// Scaffold <id>/parser.rhai and <id>/fixtures/ in the user corpus.
+    /// Scaffold <id>/parser.lua, <id>/abmx-api.lua and <id>/fixtures/.
     Init {
         /// Parser id, e.g. example-qris. It becomes the directory name.
         id: String,
@@ -535,75 +535,108 @@ fn init(id: &str, kind: InitKind, first: Option<&Path>) -> Result<i32> {
     let path = dir.join(abmx_parser::SCRIPT_FILE);
     std::fs::write(&path, script).with_context(|| format!("writing {}", path.display()))?;
     println!("wrote {}", path.display());
+
+    let stub = dir.join("abmx-api.lua");
+    if !stub.exists() {
+        std::fs::write(&stub, abmx::authoring::api_stub())
+            .with_context(|| format!("writing {}", stub.display()))?;
+        println!("wrote {}", stub.display());
+    }
+
     Ok(0)
 }
 
-const MAIL_TEMPLATE: &str = r#"// A parser is a directory: <corpus>/<id>/parser.rhai.
-// Replace the labels, then extract each field with a ctx helper.
-// Run `abmx parser explain <file.eml> --parser <id>` to see the regions.
+const MAIL_TEMPLATE: &str = r#"-- A parser is a directory: <corpus>/<id>/parser.lua.
+-- Replace the labels, then extract each field with a ctx method.
+-- Run `abmx parser explain <file.eml> --parser <id>` to see the regions.
 
-fn meta() {
-    #{
-        bank: "",                 // e.g. "example"
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        number: "id",             // id: 1.234,56   en: 1,234.56
-        kind: "purchase",         // purchase | transfer_out | transfer_in | refund | fee
-        labels: [],               // every constant label block in the template
-        api: 1,
-        version: 1,
+function meta()
+    return {
+        bank = "",                 -- e.g. "example"
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        number = "id",             -- id: 1.234,56   en: 1,234.56
+        kind = "purchase",         -- purchase | transfer_out | transfer_in | refund | fee
+        labels = {},               -- every constant label block in the template
+        api = 2,
+        version = 1,
     }
-}
+end
 
-fn parse_mail(ctx) {
-    #{
-        amount: ctx.money_in("Total Payment", "id"),
-        occurred_at: ctx.datetime_in("Transaction Date", ["%d %b %Y %H:%M:%S"], "id"),
-        counterparty: ctx.text_in("Merchant"),
-        // optional: counterparty_account, account_last4, reference_id,
-        // channel, description, extra, status, kind, warnings
+---@param ctx AbmxMailCtx
+function parse_mail(ctx)
+    return {
+        amount = ctx:money_in("Total Payment", "id"),
+        occurred_at = ctx:datetime_in("Transaction Date", { "%d %b %Y %H:%M:%S" }, "id"),
+        counterparty = ctx:text_in("Merchant"),
+        -- optional: counterparty_account, account_last4, reference_id,
+        -- channel, description, extra, status, kind, warnings
     }
-}
+end
 "#;
 
-const STATEMENT_TEMPLATE: &str = r#"// A statement parser receives positioned lines. `dump` shows them:
-//   abmx statement dump <file.pdf>
-// Rows are #{} maps; the host proves the arithmetic.
+const STATEMENT_TEMPLATE: &str = r#"-- A statement parser receives positioned lines. `dump` shows them:
+--   abmx statement dump <file.pdf>
+-- Rows are tables; the host proves the arithmetic.
 
-fn meta() {
-    #{
-        bank: "",
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        number: "en",
-        api: 1,
-        version: 1,
+function meta()
+    return {
+        bank = "",
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        number = "en",
+        api = 2,
+        version = 1,
     }
-}
+end
 
-fn parse_statement(doc) {
-    let rows = [];
-    for line in doc.lines() {
-        if !line.matches(`^\d{2}/\d{2}$`, 35.0, 88.0) { continue; }
-        rows.push(#{
-            date: line.cell(35.0, 88.0),
-            description: line.words(88.0, 380.0),
-            amount: line.money(380.0, 435.0),
-            out: line.cell(435.0, 460.0) == "DB",
-            balance: line.money_any(500.0, 600.0),
-        });
-    }
+---@param doc AbmxDoc
+function parse_statement(doc)
+    local rows = {}
+    for _, line in ipairs(doc:lines()) do
+        if line:matches([=[^\d{2}/\d{2}$]=], 35.0, 88.0) then
+            rows[#rows + 1] = {
+                date = line:cell(35.0, 88.0),
+                description = line:words(88.0, 380.0),
+                amount = line:money(380.0, 435.0),
+                out = line:cell(435.0, 460.0) == "DB",
+                balance = line:money_any(500.0, 600.0),
+            }
+        end
+    end
 
-    #{
-        period: doc.month("PERIODE"),
-        sections: [#{
-            key: "savings",
-            opening: doc.money(`SALDO AWAL\s*:\s*([\d.,]+)`),
-            closing: doc.money(`SALDO AKHIR\s*:\s*([\d.,]+)`),
-            rows: rows,
-        }],
+    return {
+        period = doc:month("PERIODE"),
+        sections = { {
+            key = "savings",
+            opening = doc:money([=[SALDO AWAL\s*:\s*([\d.,]+)]=]),
+            closing = doc:money([=[SALDO AKHIR\s*:\s*([\d.,]+)]=]),
+            rows = rows,
+        } },
     }
-}
+end
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abmx_parser::{Executor, InputKind, Script};
+
+    #[test]
+    fn templates_are_valid_lua() {
+        let mail = MAIL_TEMPLATE
+            .replace("bank = \"\"", "bank = \"example\"")
+            .replace("labels = {}", "labels = { \"Amount\" }");
+        let statement = STATEMENT_TEMPLATE.replace("bank = \"\"", "bank = \"example\"");
+
+        for (source, expected) in [(mail, InputKind::Mail), (statement, InputKind::Statement)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(abmx_parser::SCRIPT_FILE);
+            std::fs::write(&path, source).unwrap();
+            let script = Script::load(&Executor::new(), &path, "template".into()).unwrap();
+            assert_eq!(script.input(), expected);
+        }
+    }
+}

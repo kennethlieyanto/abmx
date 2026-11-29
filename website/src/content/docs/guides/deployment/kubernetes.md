@@ -66,23 +66,27 @@ Then set `gmailAuth.existingSecret` and `secrets.existingSecret`.
 
 `abmx` ships **no built-in parser corpus**. Point `parsers.existingConfigMap` at
 a ConfigMap whose **keys are parser ids** and whose **values are that parser's
-`parser.rhai`**:
+Lua script (`parser.lua`)**:
 
 ```yaml
 data:
   example.card_debit: |
-    fn meta() { #{ bank: "example", kind: "purchase", labels: ["Amount"] } }
-    fn parse_mail(ctx) { #{ amount: 1, occurred_at: "2026-01-01" } }
+    function meta()
+      return { bank = "example", kind = "purchase", labels = { "Amount" } }
+    end
+    function parse_mail(ctx)
+      return { amount = 1, occurred_at = "2026-01-01" }
+    end
   example.qris_payment: |
     …
 ```
 
-An init container expands those flat keys into `<id>/parser.rhai` directories,
+An init container expands those flat keys into `<id>/parser.lua` directories,
 and `ABMX_PARSERS` points at that directory. The image has no fallback corpus,
 so this ConfigMap is the source of truth.
 
 `examples/abmx-config/` is a tiny chart that turns the application
-`config.toml` and `files/parsers/<id>/parser.rhai` files in Git into those
+`config.toml` and `files/parsers/<id>/parser.lua` files in Git into those
 ConfigMaps.
 
 ## Values
@@ -95,7 +99,7 @@ The chart README documents every value, including image pinning, `schedule`,
 | `schedule` | `*/15 * * * *` | CronJob schedule |
 | `concurrencyPolicy` | `Forbid` | Never let two syncs overlap |
 | `config.existingConfigMap` | `""` | ConfigMap with a `config.toml` key |
-| `parsers.existingConfigMap` | `""` | ConfigMap of parser id → `parser.rhai` |
+| `parsers.existingConfigMap` | `""` | ConfigMap of parser id → `parser.lua` |
 | `gmailAuth.existingSecret` | `""` | Secret with the exported bundle |
 | `secrets.existingSecret` | `""` | Env Secret for Actual credentials |
 | `persistence.size` | `1Gi` | PVC for `/data` |

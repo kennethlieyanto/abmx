@@ -1,41 +1,46 @@
-//! The sandboxed Rhai engine and the compiled parser script.
+//! The sandboxed Lua engine and the parser script loader.
 //!
-//! One engine is built per process and shared by the registry. Each parser is
-//! compiled once into an [`AST`]; calls use a fresh [`Scope`] so a script cannot
-//! leak state from one document to the next.
+//! One Lua state is built per process and shared by the registry. Each call
+//! loads the script into a fresh environment, so state cannot leak from one
+//! document to the next or between parsers.
 //!
-//! The sandbox is deliberately small: no clock, no filesystem, no network, no
-//! `eval`, no imports, and hard limits on operations, call depth, and allocation.
+//! The sandbox is deliberately small: no filesystem, network, clock, dynamic
+//! code loading, or imports, and hard limits on instructions, memory, and wall
+//! time.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rhai::packages::{
-    ArithmeticPackage, BasicArrayPackage, BasicIteratorPackage, BasicMapPackage, BasicMathPackage,
-    BasicStringPackage, LanguageCorePackage, LogicPackage, Package,
+use mlua::{
+    Error, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, StdLib, Table, Value, Variadic,
+    VmState,
 };
-use rhai::{Dynamic, Engine, Position, Scope, AST};
 
 use crate::spec::{InputKind, Meta};
 
 /// The only file a parser directory may contain besides `fixtures/`.
-pub const SCRIPT_FILE: &str = "parser.rhai";
+pub const SCRIPT_FILE: &str = "parser.lua";
 
 /// Maximum script operations per document before the parser is aborted.
 const MAX_OPERATIONS: u64 = 10_000_000;
-/// Wall-clock ceiling per document. Protects against a pathological regex in a
-/// host helper, which an operation counter cannot see.
+/// How many Lua instructions pass between hook checks.
+const INSTRUCTION_STRIDE: u32 = 10_000;
+/// Wall-clock ceiling per document.
 const MAX_SECONDS: u64 = 10;
+/// Memory ceiling for the corpus state.
+const MAX_MEMORY: usize = 64 * 1024 * 1024;
 
-/// The engine and its per-call deadline.
-///
-/// The operation counter bounds a runaway loop; the deadline bounds a host
-/// helper (a regex match) that an operation counter cannot see. The deadline is
-/// refreshed before every call, so one slow document cannot poison the process.
+const OPERATION_LIMIT: &str = "parser exceeded its operation limit";
+const TIME_LIMIT: &str = "parser exceeded its time limit";
+
+/// The sandboxed Lua state and its per-call deadline.
 pub struct Executor {
-    engine: Engine,
+    globals: Table,
+    lua: Lua,
     deadline: Arc<Mutex<Instant>>,
+    instructions: Arc<AtomicU64>,
 }
 
 impl Default for Executor {
@@ -46,77 +51,153 @@ impl Default for Executor {
 
 impl Executor {
     pub fn new() -> Self {
+        let lua = Lua::new_with(
+            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8,
+            LuaOptions::default(),
+        )
+        .expect("create the Lua parser state");
+
+        let globals = lua.globals();
+
+        // The base library is always loaded. Remove everything that can load
+        // code, read files, or inspect the runtime, and keep stdout clean.
+        for name in [
+            "load",
+            "loadfile",
+            "dofile",
+            "require",
+            "collectgarbage",
+            "warn",
+            "setmetatable",
+            "getmetatable",
+        ] {
+            globals
+                .set(name, Value::Nil)
+                .unwrap_or_else(|error| panic!("remove Lua global `{name}`: {error}"));
+        }
+        globals
+            .set(
+                "print",
+                lua.create_function(|_, _: Variadic<Value>| Ok(()))
+                    .expect("create the Lua print stub"),
+            )
+            .expect("install the Lua print stub");
+
+        lua.set_memory_limit(MAX_MEMORY)
+            .expect("set the Lua memory limit");
+        lua.set_warning_function(|_, _, _| Ok(()));
+
+        crate::mail::register(&lua, &globals).expect("register mail host functions");
+        crate::statement::register(&lua, &globals).expect("register statement host functions");
+
         let deadline = Arc::new(Mutex::new(Instant::now()));
-        let mut engine = Engine::new_raw();
+        let instructions = Arc::new(AtomicU64::new(0));
 
-        // The language core plus the collections a table parser needs. Notably not
-        // `StandardPackage`: no clock, no blobs, no debug helpers.
-        LanguageCorePackage::new().register_into_engine(&mut engine);
-        ArithmeticPackage::new().register_into_engine(&mut engine);
-        LogicPackage::new().register_into_engine(&mut engine);
-        BasicMathPackage::new().register_into_engine(&mut engine);
-        BasicStringPackage::new().register_into_engine(&mut engine);
-        BasicArrayPackage::new().register_into_engine(&mut engine);
-        BasicMapPackage::new().register_into_engine(&mut engine);
-        BasicIteratorPackage::new().register_into_engine(&mut engine);
+        let watch_deadline = Arc::clone(&deadline);
+        let watch_instructions = Arc::clone(&instructions);
+        lua.set_hook(
+            HookTriggers::new().every_nth_instruction(INSTRUCTION_STRIDE),
+            move |_lua, _debug| {
+                let used =
+                    watch_instructions.fetch_add(u64::from(INSTRUCTION_STRIDE), Ordering::Relaxed);
+                if used >= MAX_OPERATIONS {
+                    return Err(Error::runtime(OPERATION_LIMIT));
+                }
 
-        engine.set_max_operations(MAX_OPERATIONS);
-        engine.set_max_call_levels(64);
-        engine.set_max_expr_depths(64, 64);
-        engine.set_max_string_size(256 * 1024);
-        engine.set_max_array_size(100_000);
-        engine.set_max_map_size(10_000);
+                let expired = watch_deadline
+                    .lock()
+                    .map(|deadline| Instant::now() > *deadline)
+                    .unwrap_or(true);
+                if expired {
+                    return Err(Error::runtime(TIME_LIMIT));
+                }
 
-        // `print` exists as a string helper; keep it out of stdout. A parser that
-        // needs to explain itself should return a warning instead.
-        engine.on_print(|_| {});
-        engine.on_debug(|_, _, _| {});
+                Ok(VmState::Continue)
+            },
+        )
+        .expect("install the Lua parser hook");
 
-        let watch = Arc::clone(&deadline);
-        engine.on_progress(move |_| {
-            let expired = watch
-                .lock()
-                .map(|deadline| Instant::now() > *deadline)
-                .unwrap_or(true);
-            expired.then(|| Dynamic::from("parser exceeded its time limit"))
-        });
+        Self {
+            globals,
+            lua,
+            deadline,
+            instructions,
+        }
+    }
 
-        crate::mail::register(&mut engine);
-        crate::statement::register(&mut engine);
-
-        Self { engine, deadline }
+    /// The Lua state, used by the hosts to build userdata and convert values.
+    pub(crate) fn lua(&self) -> &Lua {
+        &self.lua
     }
 
     fn arm(&self) {
         if let Ok(mut deadline) = self.deadline.lock() {
             *deadline = Instant::now() + Duration::from_secs(MAX_SECONDS);
         }
+        self.instructions.store(0, Ordering::Relaxed);
     }
 
-    /// Call a script function with a fresh scope and a fresh deadline.
+    /// Build a fresh script environment with isolated copies of the standard
+    /// library tables and read-only access to the host helpers.
+    fn fresh_env(&self) -> mlua::Result<Table> {
+        let env = self.lua.create_table()?;
+        let metatable = self.lua.create_table()?;
+        metatable.set("__index", self.globals.clone())?;
+        env.set_metatable(Some(metatable))?;
+        env.set("_G", env.clone())?;
+
+        for name in ["string", "table", "math", "utf8"] {
+            if let Some(library) = self.globals.get::<Option<Table>>(name)? {
+                env.set(name, copy_table(&self.lua, &library)?)?;
+            }
+        }
+
+        Ok(env)
+    }
+
+    /// Execute a script in a fresh environment and return that environment.
+    fn run(&self, path: &Path, source: &str) -> mlua::Result<Table> {
+        let env = self.fresh_env()?;
+        self.lua
+            .load(source)
+            .set_name(path.display().to_string())
+            .set_environment(env.clone())
+            .exec()?;
+        Ok(env)
+    }
+
+    /// Call a script function with a fresh environment and a fresh deadline.
     pub fn call(
         &self,
-        ast: &AST,
+        script: &Script,
         name: &str,
-        args: impl rhai::FuncArgs,
-    ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+        args: impl IntoLuaMulti,
+    ) -> Result<Value, Error> {
         self.arm();
-        let mut scope = Scope::new();
-        self.engine.call_fn(&mut scope, ast, name, args)
+        let env = self.run(&script.source_file, &script.source)?;
+        let function: Function = env.get(name)?;
+        function.call(args)
     }
 
-    /// Evaluate a snippet in the host engine. Only for tests and tooling;
-    /// scripts cannot reach `eval`.
-    pub fn eval(&self, source: &str) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+    /// Evaluate a snippet in the host state. Only for tests and tooling.
+    pub fn eval(&self, source: &str) -> Result<Value, Error> {
         self.arm();
-        self.engine.eval(source)
+        let env = self.fresh_env()?;
+        self.lua
+            .load(source)
+            .set_name("eval")
+            .set_environment(env)
+            .eval()
     }
+}
 
-    pub fn compile(&self, path: &Path, source: &str) -> Result<AST, String> {
-        self.engine
-            .compile(source)
-            .map_err(|error| describe_parse_error(path, &error))
+fn copy_table(lua: &Lua, source: &Table) -> mlua::Result<Table> {
+    let copy = lua.create_table()?;
+    for pair in source.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        copy.set(key, value)?;
     }
+    Ok(copy)
 }
 
 /// Build the engine every parser runs in.
@@ -124,40 +205,46 @@ pub fn engine() -> Executor {
     Executor::new()
 }
 
-/// A compiled `parser.rhai`.
+/// A loaded `parser.lua`.
 #[derive(Debug)]
 pub struct Script {
     pub id: String,
     pub meta: Meta,
     pub source_file: PathBuf,
-    pub(crate) ast: AST,
+    pub(crate) source: String,
 }
 
 impl Script {
-    /// Compile a script and read its `meta()`.
+    /// Load a script and read its `meta()`.
     pub fn load(executor: &Executor, path: &Path, id: String) -> Result<Self, String> {
         let source = std::fs::read_to_string(path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        // Checked before compiling: a constant `eval("...")` is folded by the
-        // optimizer, so it never reaches the AST.
-        reject_eval_source(&source)?;
-        let ast = executor.compile(path, &source)?;
-        reject_unsafe_calls(&ast)?;
 
-        let functions: Vec<String> = ast
-            .iter_functions()
-            .filter(|function| function.access == rhai::FnAccess::Public)
-            .map(|function| function.name.to_owned())
-            .collect();
+        executor.arm();
+        let env = executor
+            .run(path, &source)
+            .map_err(|error| describe_parse_error(path, &error))?;
 
-        let mail = functions.iter().any(|name| name == "parse_mail");
-        let statement = functions.iter().any(|name| name == "parse_statement");
+        let meta = match env
+            .get::<Value>("meta")
+            .map_err(|error| describe_parse_error(path, &error))?
+        {
+            Value::Function(function) => function,
+            Value::Nil => return Err("every parser must define `function meta()`".to_owned()),
+            _ => return Err("`meta` must be a function".to_owned()),
+        };
+
+        let mail = entry_function(&env, "parse_mail")
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let statement = entry_function(&env, "parse_statement")
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+
         let input = match (mail, statement) {
             (true, false) => InputKind::Mail,
             (false, true) => InputKind::Statement,
             (false, false) => {
                 return Err(
-                    "a parser must define `fn parse_mail(ctx)` or `fn parse_statement(doc, ctx)`"
+                    "a parser must define `function parse_mail(ctx)` or `function parse_statement(doc)`"
                         .to_owned(),
                 )
             }
@@ -168,20 +255,16 @@ impl Script {
             }
         };
 
-        if !functions.iter().any(|name| name == "meta") {
-            return Err("every parser must define `fn meta()`".to_owned());
-        }
-
-        let value: Dynamic = executor
-            .call(&ast, "meta", ())
+        let value = meta
+            .call::<Value>(())
             .map_err(|error| describe_runtime_error("meta()", &error))?;
-        let meta = Meta::from_dynamic(&value, input, &id)?;
+        let meta = Meta::from_lua(executor.lua(), value, input, &id)?;
 
         Ok(Self {
             id,
             meta,
             source_file: path.to_path_buf(),
-            ast,
+            source,
         })
     }
 
@@ -201,6 +284,14 @@ impl Script {
     }
 }
 
+fn entry_function(env: &Table, name: &str) -> Result<bool, String> {
+    match env.get::<Value>(name).map_err(|error| error.to_string())? {
+        Value::Nil => Ok(false),
+        Value::Function(_) => Ok(true),
+        _ => Err(format!("`{name}` must be a function")),
+    }
+}
+
 /// The directory a parser's fixtures live in.
 pub fn fixtures_dir(script: &Script) -> PathBuf {
     script
@@ -210,111 +301,134 @@ pub fn fixtures_dir(script: &Script) -> PathBuf {
         .unwrap_or_default()
 }
 
-/// `disable_symbol` does not cover the built-in `eval(...)` call form, so the
-/// AST is checked at load time. Nothing else in the host API evaluates strings.
-fn reject_eval_source(source: &str) -> Result<(), String> {
-    // `eval` is not a helper name in this corpus, and a false positive in a
-    // comment or string is cheap to rename. This is the only reliable place to
-    // catch the constant form, which the optimizer evaluates at compile time.
-    let uses_eval = source
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .any(|token| token == "eval");
-
-    if uses_eval {
-        return Err(
-            "`eval` is not available to parsers; return data instead of evaluating strings"
-                .to_owned(),
-        );
-    }
-    Ok(())
-}
-
-fn reject_unsafe_calls(ast: &AST) -> Result<(), String> {
-    let mut banned = None;
-    ast.walk(&mut |nodes| {
-        for node in nodes {
-            if let rhai::ASTNode::Expr(rhai::Expr::FnCall(call, _)) = node {
-                if call.name.as_str() == "eval" {
-                    banned = Some(call.name.to_string());
-                    return false;
-                }
-            }
-        }
-        true
-    });
-
-    match banned {
-        Some(name) => Err(format!(
-            "`{name}` is not available to parsers; return data instead of evaluating strings"
-        )),
-        None => Ok(()),
-    }
-}
-
-fn describe_parse_error(path: &Path, error: &rhai::ParseError) -> String {
+fn describe_parse_error(path: &Path, error: &Error) -> String {
     format!("{}: {}", path.display(), error)
 }
 
-pub(crate) fn describe_runtime_error(entry: &str, error: &rhai::EvalAltResult) -> String {
-    let position = match error.position() {
-        Position::NONE => String::new(),
-        position => format!(" at {position}"),
-    };
+pub(crate) fn describe_runtime_error(entry: &str, error: &Error) -> String {
+    match root_cause(error) {
+        Error::RuntimeError(message) if message == OPERATION_LIMIT => {
+            format!("{entry}: {OPERATION_LIMIT}")
+        }
+        Error::RuntimeError(message) if message == TIME_LIMIT => {
+            format!("{entry}: {TIME_LIMIT}")
+        }
+        Error::MemoryError(_) => {
+            format!("{entry}: parser exceeded its memory limit")
+        }
+        other => format!("{entry}: {other}"),
+    }
+}
 
+fn root_cause(error: &Error) -> &Error {
     match error {
-        rhai::EvalAltResult::ErrorFunctionNotFound(name, _) => format!(
-            "{entry}: `{name}` is not a host function{position}; see `abmx skill receipt` or `abmx skill statement` for the API"
-        ),
-        rhai::EvalAltResult::ErrorTooManyOperations(_) => {
-            format!("{entry}: parser exceeded its operation limit{position}")
-        }
-        rhai::EvalAltResult::ErrorTerminated(..) => {
-            format!("{entry}: parser exceeded its time limit{position}")
-        }
-        other => format!("{entry}: {other}{position}"),
+        Error::CallbackError { cause, .. } => root_cause(cause),
+        Error::WithContext { cause, .. } => root_cause(cause),
+        other => other,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlua::LuaSerdeExt;
+
+    #[test]
+    fn an_empty_table_deserializes_as_an_empty_sequence() {
+        let executor = Executor::new();
+        let value = executor.eval("return {}").unwrap();
+        let values: Vec<String> = executor.lua().from_value(value).unwrap();
+        assert!(values.is_empty());
+    }
 
     #[test]
     fn sandbox_exposes_no_io() {
         let executor = Executor::new();
-        for script in [
-            r#"read_file("/etc/passwd")"#,
-            r#"system("ls")"#,
-            r#"import "other" as other;"#,
+        for name in [
+            "io",
+            "os",
+            "package",
+            "debug",
+            "coroutine",
+            "require",
+            "load",
+            "dofile",
+            "setmetatable",
         ] {
-            assert!(executor.eval(script).is_err(), "script must fail: {script}");
+            assert!(
+                matches!(
+                    executor.eval(&format!("return {name}")).unwrap(),
+                    Value::Nil
+                ),
+                "`{name}` must be absent"
+            );
         }
-    }
-
-    #[test]
-    fn eval_is_rejected_at_load() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("parser.rhai");
-        std::fs::write(
-            &path,
-            r#"
-fn meta() { #{ bank: "test", kind: "purchase", labels: ["A"] } }
-fn parse_mail(ctx) { let script = "1"; eval(script) }
-"#,
-        )
-        .unwrap();
-
-        let error = Script::load(&Executor::new(), &path, "test".to_owned()).unwrap_err();
-        assert!(error.contains("eval"), "{error}");
+        assert!(executor.eval("os.execute('ls')").is_err());
+        assert!(executor.eval("require('x')").is_err());
+        assert!(executor.eval("load('return 1')").is_err());
     }
 
     #[test]
     fn runaway_loops_are_stopped() {
         let executor = Executor::new();
-        let error = executor.eval("let x = 0; loop { x += 1; }").unwrap_err();
+        let error = executor.eval("while true do end").unwrap_err();
+        let message = describe_runtime_error("eval", &error);
         assert!(
-            matches!(*error, rhai::EvalAltResult::ErrorTooManyOperations(_)),
-            "{error}"
+            message.contains("operation limit") || message.contains("time limit"),
+            "{message}"
         );
+    }
+
+    #[test]
+    fn meta_and_entry_points_are_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parser.lua");
+        std::fs::write(
+            &path,
+            r#"
+function meta()
+  return { bank = "test", kind = "purchase", labels = { "A" } }
+end
+function parse_mail(ctx)
+  return { amount = 1, occurred_at = "2026-01-01" }
+end
+"#,
+        )
+        .unwrap();
+
+        let script = Script::load(&Executor::new(), &path, "test".to_owned()).unwrap();
+        assert_eq!(script.input(), InputKind::Mail);
+    }
+
+    #[test]
+    fn state_does_not_leak_between_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parser.lua");
+        std::fs::write(
+            &path,
+            r#"
+function meta()
+  return { bank = "test", kind = "purchase", labels = { "A" } }
+end
+
+function parse_mail(ctx)
+  counter = (counter or 0) + 1
+  if counter ~= 1 then
+    error("state leaked between calls")
+  end
+  return { amount = 1, occurred_at = "2026-01-01" }
+end
+"#,
+        )
+        .unwrap();
+
+        let executor = Executor::new();
+        let script = Script::load(&executor, &path, "test".to_owned()).unwrap();
+        let ctx = executor.lua().create_table().unwrap();
+        for _ in 0..2 {
+            executor
+                .call(&script, "parse_mail", ctx.clone())
+                .expect("fresh environment");
+        }
     }
 }

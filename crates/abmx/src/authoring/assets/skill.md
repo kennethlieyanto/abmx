@@ -1,7 +1,9 @@
 # abmx parser authoring
 
-abmx ships no bank parsers. A parser is a Rhai script in the corpus,
-`~/.config/abmx/parsers/<parser-id>/parser.rhai`, verified against fixtures.
+abmx ships no bank parsers. A parser is a Lua script in the corpus,
+`~/.config/abmx/parsers/<parser-id>/parser.lua`, verified against fixtures.
+Standard `.lua` files work with tree-sitter and LuaLS; `parser init` writes an
+`abmx-api.lua` stub beside the script for completion.
 
 Read exactly one reference for the task at hand:
 
@@ -31,7 +33,7 @@ be conservative and never invent a template from one message.
 - The ledger account and UUID come from config (`abmx accounts`, `abmx setup`);
   never invent or edit them.
 - One label maps to one parser id. If a label's samples are different templates,
-  the label is mislabeled; fix gmailctl, do not guess in the parser.
+  the label is mislabeled; fix the label routing, do not guess in the parser.
 - Verify against the parser's own fixtures. Done means every fixture is
   `strict`.
 - Never leave a broken parser in the corpus; delete it and report why.

@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use abmx_tx::{Block, Extraction, Kind, Money, NormalizedEmail, Status, Transaction};
 use chrono::{FixedOffset, NaiveDate, NaiveDateTime, TimeZone};
+use mlua::{Error, Lua, LuaSerdeExt, Table, UserData, UserDataFields, UserDataMethods, Value};
 use regex::Regex;
-use rhai::{Array, Dynamic, Engine, EvalAltResult, Position};
 use serde::Deserialize;
 
 use crate::engine::{describe_runtime_error, Executor, Script};
@@ -83,209 +83,180 @@ pub fn build_regions(blocks: &[Block], labels: &[String]) -> HashMap<String, Vec
     regions
 }
 
-fn fail(message: impl Into<String>) -> Box<EvalAltResult> {
-    Box::new(EvalAltResult::ErrorRuntime(
-        message.into().into(),
-        Position::NONE,
-    ))
+fn fail(message: impl Into<String>) -> Error {
+    Error::runtime(message.into())
 }
 
-fn regex(pattern: &str) -> Result<Regex, Box<EvalAltResult>> {
+fn regex(pattern: &str) -> Result<Regex, Error> {
     Regex::new(pattern).map_err(|error| fail(format!("invalid regex `{pattern}`: {error}")))
 }
 
-fn number_style(value: &str) -> Result<NumberStyle, Box<EvalAltResult>> {
+fn number_style(value: &str) -> Result<NumberStyle, Error> {
     NumberStyle::parse(value).map_err(fail)
 }
 
-fn format_vec(formats: Array) -> Vec<String> {
-    formats
-        .into_iter()
-        .filter_map(|value| value.into_string().ok())
-        .collect()
+/// Register every global mail helper.
+pub fn register(lua: &Lua, globals: &Table) -> mlua::Result<()> {
+    globals.set(
+        "strip_spaces",
+        lua.create_function(|_, value: String| {
+            Ok(value
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>())
+        })?,
+    )?;
+
+    globals.set(
+        "date_text",
+        lua.create_function(|_, (raw, formats, locale): (String, Vec<String>, String)| {
+            parse_date(&raw, &formats, &locale)
+                .map(|date| date.format("%Y-%m-%d").to_string())
+                .map_err(fail)
+        })?,
+    )?;
+
+    globals.set(
+        "time_text",
+        lua.create_function(|_, (raw, formats): (String, Vec<String>)| {
+            parse_time(&raw, &formats)
+                .map(|time| time.format("%H:%M:%S").to_string())
+                .map_err(fail)
+        })?,
+    )?;
+
+    Ok(())
 }
 
-/// Register every `ctx.*` function and getter.
-pub fn register(engine: &mut Engine) {
-    engine.register_type_with_name::<MailCtx>("MailCtx");
+impl UserData for MailCtx {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("from", |_, this| Ok(this.from_email.clone()));
+        fields.add_field_method_get("from_name", |_, this| Ok(this.from_name.clone()));
+        fields.add_field_method_get("subject", |_, this| Ok(this.subject.clone()));
+        fields.add_field_method_get("sent_at", |_, this| Ok(this.sent_at.clone()));
+        fields.add_field_method_get("offset", |_, this| Ok(this.offset.clone()));
+        fields.add_field_method_get("blocks", |lua, this| {
+            lua.create_sequence_from(this.blocks.clone())
+        });
+        fields.add_field_method_get("text", |_, this| Ok(this.blocks.join(" ")));
+    }
 
-    engine.register_get("from", |ctx: &mut MailCtx| ctx.from_email.clone());
-    engine.register_get("from_name", |ctx: &mut MailCtx| ctx.from_name.clone());
-    engine.register_get("subject", |ctx: &mut MailCtx| ctx.subject.clone());
-    engine.register_get("sent_at", |ctx: &mut MailCtx| ctx.sent_at.clone());
-    engine.register_get("offset", |ctx: &mut MailCtx| ctx.offset.clone());
-    engine.register_get("blocks", |ctx: &mut MailCtx| {
-        ctx.blocks
-            .iter()
-            .map(|block| Dynamic::from(block.clone()))
-            .collect::<Array>()
-    });
-    engine.register_get("text", |ctx: &mut MailCtx| ctx.blocks.join(" "));
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("has_label", |_, this, label: String| {
+            Ok(this.regions.contains_key(&norm(&label)))
+        });
 
-    engine.register_fn("has_label", |ctx: &mut MailCtx, label: &str| {
-        ctx.regions.contains_key(&norm(label))
-    });
+        methods.add_method("region", |lua, this, label: String| {
+            lua.create_sequence_from(this.region(&label))
+        });
 
-    engine.register_fn("region", |ctx: &mut MailCtx, label: &str| ctx.region(label));
+        methods.add_method("text_in", |_, this, label: String| {
+            Ok(collapse(&this.region(&label).join(" ")))
+        });
 
-    engine.register_fn("text_in", |ctx: &mut MailCtx, label: &str| {
-        collapse(&ctx.region(label).join(" "))
-    });
-
-    engine.register_fn("block_in", |ctx: &mut MailCtx, label: &str, index: i64| {
-        if index < 0 {
-            return String::new();
-        }
-        ctx.region(label)
-            .get(index as usize)
-            .cloned()
-            .unwrap_or_default()
-    });
-
-    engine.register_fn(
-        "regex_in",
-        |ctx: &mut MailCtx, label: &str, pattern: &str| -> Result<String, Box<EvalAltResult>> {
-            let regex = regex(pattern)?;
-            let joined = ctx.region(label).join(" ");
-            Ok(capture(&regex, &joined).unwrap_or_default())
-        },
-    );
-
-    engine.register_fn(
-        "per_block",
-        |ctx: &mut MailCtx, label: &str, pattern: &str| -> Result<String, Box<EvalAltResult>> {
-            let regex = regex(pattern)?;
-            for block in ctx.region(label) {
-                if let Some(value) = capture(&regex, &block) {
-                    return Ok(value);
-                }
+        methods.add_method("block_in", |_, this, (label, index): (String, i64)| {
+            if index < 1 {
+                return Ok(String::new());
             }
-            Ok(String::new())
-        },
-    );
+            Ok(this
+                .region(&label)
+                .get((index - 1) as usize)
+                .cloned()
+                .unwrap_or_default())
+        });
 
-    engine.register_fn(
-        "matches_in",
-        |ctx: &mut MailCtx, label: &str, pattern: &str| -> Result<bool, Box<EvalAltResult>> {
-            Ok(regex(pattern)?.is_match(&ctx.region(label).join(" ")))
-        },
-    );
+        methods.add_method("regex_in", |_, this, (label, pattern): (String, String)| {
+            let regex = regex(&pattern)?;
+            let joined = this.region(&label).join(" ");
+            Ok(capture(&regex, &joined).unwrap_or_default())
+        });
 
-    engine.register_fn("strip_spaces", |value: &str| {
-        value
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .collect::<String>()
-    });
+        methods.add_method(
+            "per_block",
+            |_, this, (label, pattern): (String, String)| {
+                let regex = regex(&pattern)?;
+                for block in this.region(&label) {
+                    if let Some(value) = capture(&regex, &block) {
+                        return Ok(value);
+                    }
+                }
+                Ok(String::new())
+            },
+        );
 
-    register_money(engine);
-    register_dates(engine);
-}
+        methods.add_method(
+            "matches_in",
+            |_, this, (label, pattern): (String, String)| {
+                Ok(regex(&pattern)?.is_match(&this.region(&label).join(" ")))
+            },
+        );
 
-fn register_money(engine: &mut Engine) {
-    engine.register_fn(
-        "money_in",
-        |ctx: &mut MailCtx, label: &str, style: &str| -> Result<i64, Box<EvalAltResult>> {
-            let raw = ctx.region(label).join(" ");
+        methods.add_method("money_in", |_, this, (label, style): (String, String)| {
+            let raw = this.region(&label).join(" ");
             if raw.trim().is_empty() {
                 return Err(fail(format!("label `{label}` is not present")));
             }
-            parse_decimal(&raw, number_style(style)?, ctx.exponent).map_err(fail)
-        },
-    );
+            parse_decimal(&raw, number_style(&style)?, this.exponent).map_err(fail)
+        });
 
-    engine.register_fn(
-        "money_regex_in",
-        |ctx: &mut MailCtx,
-         label: &str,
-         pattern: &str,
-         style: &str|
-         -> Result<i64, Box<EvalAltResult>> {
-            let regex = regex(pattern)?;
-            let raw = capture(&regex, &ctx.region(label).join(" "))
-                .ok_or_else(|| fail(format!("label `{label}`: no match for `{pattern}`")))?;
-            parse_decimal(&raw, number_style(style)?, ctx.exponent).map_err(fail)
-        },
-    );
+        methods.add_method(
+            "money_regex_in",
+            |_, this, (label, pattern, style): (String, String, String)| {
+                let regex = regex(&pattern)?;
+                let raw = capture(&regex, &this.region(&label).join(" "))
+                    .ok_or_else(|| fail(format!("label `{label}`: no match for `{pattern}`")))?;
+                parse_decimal(&raw, number_style(&style)?, this.exponent).map_err(fail)
+            },
+        );
 
-    engine.register_fn(
-        "money",
-        |ctx: &mut MailCtx, raw: &str, style: &str| -> Result<i64, Box<EvalAltResult>> {
+        methods.add_method("money", |_, this, (raw, style): (String, String)| {
             if raw.trim().is_empty() {
                 return Err(fail("money(): the value is empty"));
             }
-            parse_decimal(raw, number_style(style)?, ctx.exponent).map_err(fail)
-        },
-    );
+            parse_decimal(&raw, number_style(&style)?, this.exponent).map_err(fail)
+        });
+
+        methods.add_method(
+            "datetime_in",
+            |_, this, (label, formats, locale): (String, Vec<String>, String)| {
+                let raw = this.region(&label).join(" ");
+                if raw.trim().is_empty() {
+                    return Err(fail(format!("label `{label}` is not present")));
+                }
+                let parsed = parse_datetime_loose(&raw, &formats, &locale).map_err(fail)?;
+                Ok(parsed.format("%Y-%m-%dT%H:%M:%S").to_string())
+            },
+        );
+
+        methods.add_method(
+            "date_in",
+            |_, this, (label, formats, locale): (String, Vec<String>, String)| {
+                let raw = this.region(&label).join(" ");
+                if raw.trim().is_empty() {
+                    return Err(fail(format!("label `{label}` is not present")));
+                }
+                parse_date_loose(&raw, &formats, &locale)
+                    .map(|date| date.format("%Y-%m-%d").to_string())
+                    .map_err(fail)
+            },
+        );
+
+        methods.add_method(
+            "time_in",
+            |_, this, (label, formats): (String, Vec<String>)| {
+                let raw = this.region(&label).join(" ");
+                if raw.trim().is_empty() {
+                    return Err(fail(format!("label `{label}` is not present")));
+                }
+                parse_time_loose(&raw, &formats)
+                    .map(|time| time.format("%H:%M:%S").to_string())
+                    .map_err(fail)
+            },
+        );
+    }
 }
 
-fn register_dates(engine: &mut Engine) {
-    engine.register_fn(
-        "datetime_in",
-        |ctx: &mut MailCtx,
-         label: &str,
-         formats: Array,
-         locale: &str|
-         -> Result<String, Box<EvalAltResult>> {
-            let raw = ctx.region(label).join(" ");
-            if raw.trim().is_empty() {
-                return Err(fail(format!("label `{label}` is not present")));
-            }
-            let parsed = parse_datetime_loose(&raw, &format_vec(formats), locale).map_err(fail)?;
-            Ok(parsed.format("%Y-%m-%dT%H:%M:%S").to_string())
-        },
-    );
-
-    engine.register_fn(
-        "date_in",
-        |ctx: &mut MailCtx,
-         label: &str,
-         formats: Array,
-         locale: &str|
-         -> Result<String, Box<EvalAltResult>> {
-            let raw = ctx.region(label).join(" ");
-            if raw.trim().is_empty() {
-                return Err(fail(format!("label `{label}` is not present")));
-            }
-            parse_date_loose(&raw, &format_vec(formats), locale)
-                .map(|date| date.format("%Y-%m-%d").to_string())
-                .map_err(fail)
-        },
-    );
-
-    engine.register_fn(
-        "time_in",
-        |ctx: &mut MailCtx, label: &str, formats: Array| -> Result<String, Box<EvalAltResult>> {
-            let raw = ctx.region(label).join(" ");
-            if raw.trim().is_empty() {
-                return Err(fail(format!("label `{label}` is not present")));
-            }
-            parse_time_loose(&raw, &format_vec(formats))
-                .map(|time| time.format("%H:%M:%S").to_string())
-                .map_err(fail)
-        },
-    );
-
-    engine.register_fn(
-        "date_text",
-        |raw: &str, formats: Array, locale: &str| -> Result<String, Box<EvalAltResult>> {
-            parse_date(raw, &format_vec(formats), locale)
-                .map(|date| date.format("%Y-%m-%d").to_string())
-                .map_err(fail)
-        },
-    );
-
-    engine.register_fn(
-        "time_text",
-        |raw: &str, formats: Array| -> Result<String, Box<EvalAltResult>> {
-            parse_time(raw, &format_vec(formats))
-                .map(|time| time.format("%H:%M:%S").to_string())
-                .map_err(fail)
-        },
-    );
-}
-
-/// What `parse_mail` returns: a map, or an array of maps.
+/// What `parse_mail` returns: a table, or an array of tables.
 #[derive(Debug, Deserialize)]
 pub struct ObservedMail {
     /// Unsigned magnitude in currency minor units.
@@ -322,11 +293,15 @@ pub fn parse(
     account: &str,
 ) -> Result<Vec<Transaction>, String> {
     let ctx = MailCtx::build(email, &script.meta);
-    let value: Dynamic = executor
-        .call(&script.ast, "parse_mail", (ctx,))
+    let ctx = executor
+        .lua()
+        .create_userdata(ctx)
+        .map_err(|error| format!("parse_mail: {error}"))?;
+    let value = executor
+        .call(script, "parse_mail", ctx)
         .map_err(|error| describe_runtime_error("parse_mail", &error))?;
 
-    let observed = observed_list(&value)?;
+    let observed = observed_list(executor.lua(), value)?;
     if observed.is_empty() {
         return Err("parse_mail returned no transactions".to_owned());
     }
@@ -338,15 +313,23 @@ pub fn parse(
         .collect()
 }
 
-fn observed_list(value: &Dynamic) -> Result<Vec<ObservedMail>, String> {
-    if value.is::<rhai::Map>() {
-        return rhai::serde::from_dynamic::<ObservedMail>(value)
+fn observed_list(lua: &Lua, value: Value) -> Result<Vec<ObservedMail>, String> {
+    let single = match &value {
+        Value::Table(table) => table
+            .contains_key("amount")
+            .map_err(|error| format!("parse_mail returned an unreadable table: {error}"))?,
+        _ => false,
+    };
+
+    if single {
+        return lua
+            .from_value::<ObservedMail>(value)
             .map(|row| vec![row])
-            .map_err(|error| format!("parse_mail must return a transaction map: {error}"));
+            .map_err(|error| format!("parse_mail must return a transaction table: {error}"));
     }
 
-    rhai::serde::from_dynamic::<Vec<ObservedMail>>(value)
-        .map_err(|error| format!("parse_mail must return a map or an array of maps: {error}"))
+    lua.from_value::<Vec<ObservedMail>>(value)
+        .map_err(|error| format!("parse_mail must return a table or an array of tables: {error}"))
 }
 
 fn build(
@@ -478,16 +461,21 @@ mod tests {
     }
 
     #[test]
-    fn observed_list_accepts_one_map_or_an_array() {
+    fn observed_list_accepts_one_table_or_an_array() {
         let engine = crate::engine::engine();
-        let single: Dynamic = engine
-            .eval(r#"#{ amount: 1, occurred_at: "2026-01-01" }"#)
+        let single: Value = engine
+            .eval(r#"return { amount = 1, occurred_at = "2026-01-01" }"#)
             .unwrap();
-        assert_eq!(observed_list(&single).unwrap().len(), 1);
+        assert_eq!(observed_list(engine.lua(), single).unwrap().len(), 1);
 
-        let many: Dynamic = engine
-            .eval(r#"[#{ amount: 1, occurred_at: "2026-01-01" }, #{ amount: 2, occurred_at: "2026-01-02" }]"#)
+        let many: Value = engine
+            .eval(
+                r#"return {
+                    { amount = 1, occurred_at = "2026-01-01" },
+                    { amount = 2, occurred_at = "2026-01-02" },
+                }"#,
+            )
             .unwrap();
-        assert_eq!(observed_list(&many).unwrap().len(), 2);
+        assert_eq!(observed_list(engine.lua(), many).unwrap().len(), 2);
     }
 }

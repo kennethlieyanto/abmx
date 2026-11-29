@@ -1,13 +1,14 @@
 # Authoring a statement parser
 
 A statement parser turns the PDF attachment(s) of a statement email into many
-verified transactions. It is a Rhai script at `<corpus>/<id>/parser.rhai`; the
+verified transactions. It is a Lua script at `<corpus>/<id>/parser.lua`; the
 directory name is the parser id. The corpus is normally
 `~/.config/abmx/parsers/` (see `[general].parsers`). The script reports
 observations; the host proves the arithmetic.
 
-Routing is explicit: gmailctl applies `financial_statements/<id>` (or your
-configured prefix) and `[statements.accounts]` maps that id to a ledger account.
+Routing is explicit: the mail carries a `financial_statements/<id>` label (or
+your configured prefix) and `[statements.accounts]` maps that id to a ledger
+account.
 One email can carry several PDFs, and one PDF can hold several product
 sections.
 
@@ -23,10 +24,10 @@ sections.
 3. **Confirm one template.** If a label's PDFs differ in layout, stop: the label
    is mislabeled. Never write a parser that guesses.
 4. **Pick the id.** `financial_statements/bca-savings` becomes `bca-savings`.
-5. **Scaffold.** `abmx parser init <id> --kind statement` writes `parser.rhai`
-   and `fixtures/`.
+5. **Scaffold.** `abmx parser init <id> --kind statement` writes `parser.lua`,
+   `abmx-api.lua`, and `fixtures/`.
 6. **Write `meta()` and `parse_statement(doc)`.** Build one section per product
-   and one row per transaction line.
+   and one row per transaction line. Methods use `:`.
 7. **Verify.** Copy the PDFs to `fixtures/` and run
    `abmx statement check --parsers <corpus> --parser <id> --password-file <file> -v`
    until every fixture is `strict`.
@@ -49,59 +50,63 @@ there is no partial import and no per-row heuristic.
 
 ## Skeleton
 
-```rhai
-fn meta() {
-    #{
-        bank: "bca",
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        number: "en",     // en: 1,234.56   id: 1.234,56
-        exponent: 2,      // only when the bank prints sub-unit precision
-        api: 1,
-        version: 1,
+```lua
+function meta()
+    return {
+        bank = "bca",
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        number = "en",     -- en: 1,234.56   id: 1.234,56
+        exponent = 2,      -- only when the bank prints sub-unit precision
+        api = 2,
+        version = 1,
     }
-}
+end
 
-fn parse_statement(doc) {
-    let rows = [];
-    for line in doc.lines() {
-        if !line.matches(`^\d{2}/\d{2}$`, 35.0, 88.0) { continue; }
-        let description = line.words(88.0, 380.0);
-        if description == "SALDO AWAL" { continue; }
+---@param doc AbmxDoc
+function parse_statement(doc)
+    local rows = {}
+    for _, line in ipairs(doc:lines()) do
+        if line:matches([=[^\d{2}/\d{2}$]=], 35.0, 88.0) then
+            local description = line:words(88.0, 380.0)
+            if description ~= "SALDO AWAL" then
+                rows[#rows + 1] = {
+                    date = line:cell(35.0, 88.0),
+                    description = description,
+                    amount = line:money(380.0, 435.0),
+                    out = line:cell(435.0, 460.0) == "DB",
+                    balance = line:money_any(500.0, 600.0),   -- nil when empty
+                }
+            end
+        end
+    end
 
-        rows.push(#{
-            date: line.cell(35.0, 88.0),
-            description: description,
-            amount: line.money(380.0, 435.0),
-            out: line.cell(435.0, 460.0) == "DB",
-            balance: line.money_any(500.0, 600.0),   // () when empty
-        });
+    return {
+        period = doc:month("PERIODE"),               -- PERIODE : OKTOBER 2026
+        account = doc:regex([=[NO\. REKENING\s*:?\s*(\d{10,})]=]),
+        sections = { {
+            key = "savings",
+            opening = doc:money([=[SALDO AWAL\s*:\s*([\d.,]+)]=]),
+            closing = doc:money([=[SALDO AKHIR\s*:\s*([\d.,]+)]=]),
+            total_credit = doc:money([=[MUTASI CR\s*:\s*([\d.,]+)]=]),
+            total_debit = doc:money([=[MUTASI DB\s*:\s*([\d.,]+)]=]),
+            rows = rows,
+        } },
     }
-
-    #{
-        period: doc.month("PERIODE"),               // PERIODE : OKTOBER 2026
-        account: doc.regex(`NO\. REKENING\s*:?\s*(\d{10,})`),
-        sections: [#{
-            key: "savings",
-            opening: doc.money(`SALDO AWAL\s*:\s*([\d.,]+)`),
-            closing: doc.money(`SALDO AKHIR\s*:\s*([\d.,]+)`),
-            total_credit: doc.money(`MUTASI CR\s*:\s*([\d.,]+)`),
-            total_debit: doc.money(`MUTASI DB\s*:\s*([\d.,]+)`),
-            rows: rows,
-        }],
-    }
-}
+end
 ```
 
 A numeric period is equally fine:
 
-```rhai
-let period = #{
-    start: doc.date_text(doc.regex_group(`Period\s*:\s*([\d/]+)`, 1), ["%d/%m/%y"], "en"),
-    end: doc.date_text(doc.regex_group(`s/d\s*([\d/]+)`, 1), ["%d/%m/%y"], "en"),
-};
+```lua
+local period = {
+    start = doc:date_text(doc:regex_group([=[Period\s*:\s*([\d/]+)]=], 1), { "%d/%m/%y" }, "en"),
+    ["end"] = doc:date_text(doc:regex_group([=[s/d\s*([\d/]+)]=], 1), { "%d/%m/%y" }, "en"),
+}
 ```
+
+`end` is a Lua keyword, so the key is written `["end"]`.
 
 ## The document (`doc`)
 
@@ -109,19 +114,20 @@ let period = #{
 | --- | --- |
 | `doc.page_count` | number of pages read |
 | `doc.text` | all lines joined with newlines |
-| `doc.lines()` | array of `Line` |
-| `doc.regex(pattern)` | first capture over the whole text |
-| `doc.regex_group(pattern, n)` | capture group `n` (number or name) |
-| `doc.has(pattern)` | boolean |
-| `doc.money(pattern)` | capture parsed as scale-2 money |
-| `doc.money_text(raw)` | arbitrary text parsed as scale-2 money |
-| `doc.int(pattern)` | capture parsed as an integer |
-| `doc.date_text(raw, formats, locale)` | `YYYY-MM-DD` |
-| `doc.month(label)` | `#{start, end}` covering the printed month |
+| `doc:lines()` | array of `Line` |
+| `doc:regex(pattern)` | first capture over the whole text |
+| `doc:regex_group(pattern, n)` | capture group `n` (number or name) |
+| `doc:has(pattern)` | boolean |
+| `doc:money(pattern)` | capture parsed as scale-2 money |
+| `doc:money_text(raw)` | arbitrary text parsed as scale-2 money |
+| `doc:int(pattern)` | capture parsed as an integer |
+| `doc:date_text(raw, formats, locale)` | `YYYY-MM-DD` |
+| `doc:month(label)` | `{ start = ..., ["end"] = ... }` for the printed month |
 
-Money from `doc.money` is **scale 2** (hundredths), independent of the currency:
-`278301099` is `2,783,010.99`. `doc.month(label)` understands Indonesian and
-English month names, full or abbreviated.
+Money from `doc:money` is **scale 2** (hundredths), independent of the currency:
+`278301099` is `2,783,010.99`. `doc:month(label)` understands Indonesian and
+English month names, full or abbreviated. Patterns are Rust `regex`, not Lua
+patterns.
 
 ## A line (`Line`)
 
@@ -129,38 +135,38 @@ English month names, full or abbreviated.
 | --- | --- |
 | `line.text` | the whole line, runs concatenated |
 | `line.page` / `line.y` | provenance |
-| `line.cell(x0, x1)` | runs in `[x0, x1)` concatenated and collapsed |
-| `line.words(x0, x1)` | the same runs joined with single spaces |
-| `line.matches(pattern, x0, x1)` | regex over the cell |
-| `line.contains(text, x0, x1)` | substring over the cell |
-| `line.money(x0, x1)` | cell parsed as scale-2 money |
-| `line.money_any(x0, x1)` | money, or `()` when the cell is empty |
+| `line:cell(x0, x1)` | runs in `[x0, x1)` concatenated and collapsed |
+| `line:words(x0, x1)` | the same runs joined with single spaces |
+| `line:matches(pattern, x0, x1)` | regex over the cell |
+| `line:contains(text, x0, x1)` | substring over the cell |
+| `line:money(x0, x1)` | cell parsed as scale-2 money |
+| `line:money_any(x0, x1)` | money, or `nil` when the cell is empty |
 
 Use `cell` for dates, amounts, markers, and balances: it mirrors the printed
 layout. Use `words` for descriptions, so adjacent runs do not fuse.
 
 ## Return value
 
-```rhai
-#{
-    period: #{ start: "2026-10-01", end: "2026-10-31" },
-    account: "0332221432",        // optional, identity only
-    pages: 3,                     // optional, catches a truncated download
-    sections: [ #{
-        key: "savings",           // becomes Transaction.account
-        opening: 278301099,
-        closing: 560291264,
-        total_credit: 500007765,  // optional
-        total_debit: 218017600,   // optional
-        date_format: "%d/%m",     // default
-        rows: [ #{
-            date: "02/10",
-            description: "TGL: 02/10",
-            amount: 7150000,      // unsigned magnitude; `out` decides the sign
-            out: true,
-            balance: 271151099,   // omit or () when not printed
-        } ],
-    } ],
+```lua
+return {
+    period = { start = "2026-10-01", ["end"] = "2026-10-31" },
+    account = "0332221432",        -- optional, identity only
+    pages = 3,                     -- optional, catches a truncated download
+    sections = { {
+        key = "savings",           -- becomes Transaction.account
+        opening = 278301099,
+        closing = 560291264,
+        total_credit = 500007765,  -- optional
+        total_debit = 218017600,   -- optional
+        date_format = "%d/%m",     -- default
+        rows = { {
+            date = "02/10",
+            description = "TGL: 02/10",
+            amount = 7150000,      -- unsigned magnitude; `out` decides the sign
+            out = true,
+            balance = 271151099,   -- omit or nil when not printed
+        } },
+    } },
 }
 ```
 

@@ -5,6 +5,12 @@ use std::path::PathBuf;
 
 use abmx_parser::{Options, Parser};
 
+#[test]
+fn parser_remains_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Parser>();
+}
+
 fn temp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("abmx-test-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -15,35 +21,35 @@ fn temp(name: &str) -> PathBuf {
 fn script(version: u32) -> String {
     format!(
         r#"
-fn meta() {{
-    #{{
-        bank: "test",
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        kind: "purchase",
-        labels: ["Amount", "Date"],
-        api: 1,
-        version: {version},
+function meta()
+    return {{
+        bank = "test",
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        kind = "purchase",
+        labels = {{ "Amount", "Date" }},
+        api = 2,
+        version = {version},
     }}
-}}
+end
 
-fn parse_mail(ctx) {{
-    #{{
-        amount: ctx.money_in("Amount", "id"),
-        occurred_at: ctx.date_in("Date", ["%d-%m-%Y"], "en"),
-        counterparty: "test",
+function parse_mail(ctx)
+    return {{
+        amount = ctx:money_in("Amount", "id"),
+        occurred_at = ctx:date_in("Date", {{ "%d-%m-%Y" }}, "en"),
+        counterparty = "test",
     }}
-}}
+end
 "#
     )
 }
 
-/// Write `root/<id>/parser.rhai`, the layout the loader expects.
+/// Write `root/<id>/parser.lua`, the layout the loader expects.
 fn write_parser(root: &std::path::Path, id: &str, version: u32) {
     let dir = root.join(id);
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("parser.rhai"), script(version)).unwrap();
+    fs::write(dir.join("parser.lua"), script(version)).unwrap();
 }
 
 #[test]
@@ -93,7 +99,7 @@ fn directory_name_must_look_like_a_parser_id() {
     let root = temp("mismatch");
     let dir = root.join(".wrongname");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("parser.rhai"), script(1)).unwrap();
+    fs::write(dir.join("parser.lua"), script(1)).unwrap();
 
     let result = Parser::load(&Options {
         parsers: vec![root],
@@ -116,7 +122,25 @@ fn old_toml_layout_gets_an_actionable_error() {
     .expect("must fail")
     .to_string();
 
+    assert!(error.contains("parser.lua"), "got: {error}");
+}
+
+#[test]
+fn old_rhai_script_gets_an_actionable_error() {
+    let root = temp("old-rhai");
+    let dir = root.join("bank.one");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("parser.rhai"), "fn meta() { #{ bank: \"test\" } }").unwrap();
+
+    let error = Parser::load(&Options {
+        parsers: vec![root],
+    })
+    .err()
+    .expect("must fail")
+    .to_string();
+
     assert!(error.contains("parser.rhai"), "got: {error}");
+    assert!(error.contains("parser.lua"), "got: {error}");
 }
 
 #[test]
@@ -125,8 +149,8 @@ fn missing_entry_point_is_rejected() {
     let dir = root.join("bank.one");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
-        dir.join("parser.rhai"),
-        r#"fn meta() { #{ bank: "test", kind: "purchase", labels: ["A"] } }"#,
+        dir.join("parser.lua"),
+        r#"function meta() return { bank = "test", kind = "purchase", labels = { "A" } } end"#,
     )
     .unwrap();
 
@@ -146,11 +170,11 @@ fn both_entry_points_are_rejected() {
     let dir = root.join("bank.one");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
-        dir.join("parser.rhai"),
+        dir.join("parser.lua"),
         r#"
-fn meta() { #{ bank: "test", kind: "purchase", labels: ["A"] } }
-fn parse_mail(ctx) { #{} }
-fn parse_statement(doc) { #{} }
+function meta() return { bank = "test", kind = "purchase", labels = { "A" } } end
+function parse_mail(ctx) return {} end
+function parse_statement(doc) return {} end
 "#,
     )
     .unwrap();
@@ -191,7 +215,7 @@ fn configmap_style_symlinks_are_followed() {
     let root = temp("configmap");
     let data = root.join("..data");
     fs::create_dir_all(data.join("bank.one")).unwrap();
-    fs::write(data.join("bank.one/parser.rhai"), script(1)).unwrap();
+    fs::write(data.join("bank.one/parser.lua"), script(1)).unwrap();
     std::os::unix::fs::symlink(data.join("bank.one"), root.join("bank.one")).unwrap();
 
     let (parser, _) = Parser::load(&Options {

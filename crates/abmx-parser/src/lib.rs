@@ -1,14 +1,14 @@
-//! Scripted bank parsers: a `parser.rhai` per directory, transactions out.
+//! Scripted bank parsers: a `parser.lua` per directory, transactions out.
 //!
 //! The corpus is runtime data. A parser is a directory:
 //!
 //! ```text
 //! <corpus>/<id>/
-//!   parser.rhai
+//!   parser.lua
 //!   fixtures/
 //! ```
 //!
-//! The directory name is the parser id. `parser.rhai` defines `meta()` and one
+//! The directory name is the parser id. `parser.lua` defines `meta()` and one
 //! entry point, `parse_mail(ctx)` or `parse_statement(doc)`. The script only
 //! produces observations; identity, offsets, `Strict`, and the statement
 //! arithmetic stay in Rust.
@@ -54,6 +54,8 @@ pub enum Error {
     NoParsers { path: PathBuf, hint: &'static str },
     #[error("{path}: parser directory `{found}` is not a valid id")]
     InvalidId { path: PathBuf, found: String },
+    #[error("{path}: `parser.rhai` is no longer supported; rename it to `parser.lua` and port it to Lua")]
+    LegacyScript { path: PathBuf },
     #[error("no parser specs found")]
     NoCorpus { tried: Vec<PathBuf> },
     #[error("no parser scripts in {path} (found via {found_via}); pass --parsers <dir> or remove the directory")]
@@ -97,7 +99,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Load every `parser.rhai` under one directory.
+    /// Load every `parser.lua` under one directory.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, Error> {
         Self::from_dirs(&[dir.as_ref().to_path_buf()])
     }
@@ -110,6 +112,10 @@ impl Registry {
         let mut seen: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
 
         for dir in dirs {
+            if let Some(path) = find_legacy_script(dir) {
+                return Err(Error::LegacyScript { path });
+            }
+
             let mut paths = Vec::new();
             collect_scripts(dir, &mut paths)?;
             paths.sort();
@@ -149,7 +155,7 @@ impl Registry {
         if parsers.is_empty() {
             let path = dirs.first().cloned().unwrap_or_default();
             let hint = if dirs.iter().any(|dir| has_old_specs(dir)) {
-                " (found `config.toml`; parsers are now `parser.rhai`, see `abmx skill receipt` or `abmx skill statement`)"
+                " (found `config.toml`; parsers are now `parser.lua`, see `abmx skill receipt` or `abmx skill statement`)"
             } else {
                 ""
             };
@@ -405,12 +411,7 @@ fn inspect(dir: &Path) -> (bool, bool) {
         return (false, false);
     }
 
-    let mut paths = Vec::new();
-    let has_specs = collect_scripts(dir, &mut paths)
-        .ok()
-        .is_some_and(|()| !paths.is_empty());
-
-    (exists, has_specs)
+    (exists, has_script_file(dir))
 }
 
 impl Options {
@@ -586,6 +587,69 @@ fn collect_scripts(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+fn has_script_file(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if hidden(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            if path.file_name().and_then(|name| name.to_str()) == Some("fixtures") {
+                continue;
+            }
+            if has_script_file(&path) {
+                return true;
+            }
+        } else if is_script(&path) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Find a stale `parser.rhai` anywhere under a corpus directory.
+fn find_legacy_script(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if hidden(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            if path.file_name().and_then(|name| name.to_str()) == Some("fixtures") {
+                continue;
+            }
+            if let Some(found) = find_legacy_script(&path) {
+                return Some(found);
+            }
+        } else if path.file_name().and_then(|name| name.to_str()) == Some("parser.rhai") {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+fn hidden(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.starts_with(".."))
+        .unwrap_or(false)
+}
+
+fn is_script(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(SCRIPT_FILE) | Some("parser.rhai")
+    )
 }
 
 fn collect_eml_files(dir: &Path, out: &mut Vec<PathBuf>) {

@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use abmx_doc::{Document, Line};
 use abmx_tx::{Extraction, Kind, Money, Source, Status, Transaction};
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
+use mlua::{Error, Lua, LuaSerdeExt, Table, UserData, UserDataFields, UserDataMethods, Value};
 use regex::Regex;
-use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, Position};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -86,197 +86,156 @@ impl DocCtx {
     }
 }
 
-fn fail(message: impl Into<String>) -> Box<EvalAltResult> {
-    Box::new(EvalAltResult::ErrorRuntime(
-        message.into().into(),
-        Position::NONE,
-    ))
+fn fail(message: impl Into<String>) -> Error {
+    Error::runtime(message.into())
 }
 
-fn regex(pattern: &str) -> Result<Regex, Box<EvalAltResult>> {
+fn regex(pattern: &str) -> Result<Regex, Error> {
     Regex::new(pattern).map_err(|error| fail(format!("invalid regex `{pattern}`: {error}")))
 }
 
-fn format_vec(formats: Array) -> Vec<String> {
-    formats
-        .into_iter()
-        .filter_map(|value| value.into_string().ok())
-        .collect()
+/// Register statement host globals. There are none today; the API lives on
+/// the `DocCtx` and `LineObj` userdata.
+pub fn register(_lua: &Lua, _globals: &Table) -> mlua::Result<()> {
+    Ok(())
 }
 
-/// Register every `doc.*` and line function.
-pub fn register(engine: &mut Engine) {
-    engine.register_type_with_name::<DocCtx>("DocCtx");
-    engine.register_type_with_name::<LineObj>("Line");
+impl UserData for DocCtx {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("page_count", |_, this| Ok(this.page_count));
+        fields.add_field_method_get("text", |_, this| Ok(this.text.clone()));
+    }
 
-    engine.register_get("page_count", |doc: &mut DocCtx| doc.page_count);
-    engine.register_get("text", |doc: &mut DocCtx| doc.text.clone());
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("lines", |lua, this, ()| {
+            let lines = lua.create_table_with_capacity(this.lines.len(), 0)?;
+            for (index, line) in this.lines.iter().enumerate() {
+                lines.set(index + 1, lua.create_userdata(line.clone())?)?;
+            }
+            Ok(lines)
+        });
 
-    engine.register_get("text", |line: &mut LineObj| line.text.clone());
-    engine.register_get("page", |line: &mut LineObj| line.page);
-    engine.register_get("y", |line: &mut LineObj| line.y);
+        methods.add_method("regex", |_, this, pattern: String| {
+            Ok(capture(&regex(&pattern)?, &this.text).unwrap_or_default())
+        });
 
-    engine.register_fn("lines", |doc: &mut DocCtx| {
-        doc.lines
-            .iter()
-            .cloned()
-            .map(Dynamic::from)
-            .collect::<Array>()
-    });
+        methods.add_method(
+            "regex_group",
+            |_, this, (pattern, group): (String, Value)| {
+                let regex = regex(&pattern)?;
+                let captures = regex
+                    .captures(&this.text)
+                    .ok_or_else(|| fail(format!("no match for `{pattern}`")))?;
 
-    engine.register_fn(
-        "regex",
-        |doc: &mut DocCtx, pattern: &str| -> Result<String, Box<EvalAltResult>> {
-            Ok(capture(&regex(pattern)?, &doc.text).unwrap_or_default())
-        },
-    );
+                let value = match &group {
+                    Value::Integer(index) => usize::try_from(*index)
+                        .ok()
+                        .and_then(|index| captures.get(index)),
+                    Value::String(name) => {
+                        let name = name.to_string_lossy();
+                        captures
+                            .name(name.as_ref())
+                            .or_else(|| name.parse::<usize>().ok().and_then(|i| captures.get(i)))
+                    }
+                    _ => return Err(fail("regex_group(): group must be a number or name")),
+                }
+                .ok_or_else(|| fail(format!("`{pattern}` has no group `{group:?}`")))?;
 
-    engine.register_fn(
-        "regex_group",
-        |doc: &mut DocCtx, pattern: &str, group: i64| -> Result<String, Box<EvalAltResult>> {
-            let regex = regex(pattern)?;
-            let captures = regex
-                .captures(&doc.text)
-                .ok_or_else(|| fail(format!("no match for `{pattern}`")))?;
-            let value = usize::try_from(group)
-                .ok()
-                .and_then(|index| captures.get(index))
-                .ok_or_else(|| fail(format!("`{pattern}` has no group `{group}`")))?;
-            Ok(value.as_str().trim().to_owned())
-        },
-    );
+                Ok(value.as_str().trim().to_owned())
+            },
+        );
 
-    engine.register_fn(
-        "regex_group",
-        |doc: &mut DocCtx, pattern: &str, group: &str| -> Result<String, Box<EvalAltResult>> {
-            let regex = regex(pattern)?;
-            let captures = regex
-                .captures(&doc.text)
-                .ok_or_else(|| fail(format!("no match for `{pattern}`")))?;
-            let value = captures
-                .name(group)
-                .or_else(|| group.parse::<usize>().ok().and_then(|i| captures.get(i)))
-                .ok_or_else(|| fail(format!("`{pattern}` has no group `{group}`")))?;
-            Ok(value.as_str().trim().to_owned())
-        },
-    );
+        methods.add_method("has", |_, this, pattern: String| {
+            Ok(regex(&pattern)?.is_match(&this.text))
+        });
 
-    engine.register_fn(
-        "has",
-        |doc: &mut DocCtx, pattern: &str| -> Result<bool, Box<EvalAltResult>> {
-            Ok(regex(pattern)?.is_match(&doc.text))
-        },
-    );
-
-    engine.register_fn(
-        "money",
-        |doc: &mut DocCtx, pattern: &str| -> Result<i64, Box<EvalAltResult>> {
-            let raw = capture(&regex(pattern)?, &doc.text)
+        methods.add_method("money", |_, this, pattern: String| {
+            let raw = capture(&regex(&pattern)?, &this.text)
                 .ok_or_else(|| fail(format!("money `{pattern}`: no match")))?;
-            parse_decimal(&raw, doc.number, 2).map_err(fail)
-        },
-    );
+            parse_decimal(&raw, this.number, 2).map_err(fail)
+        });
 
-    engine.register_fn(
-        "int",
-        |doc: &mut DocCtx, pattern: &str| -> Result<i64, Box<EvalAltResult>> {
-            let raw = capture(&regex(pattern)?, &doc.text)
+        methods.add_method("int", |_, this, pattern: String| {
+            let raw = capture(&regex(&pattern)?, &this.text)
                 .ok_or_else(|| fail(format!("int `{pattern}`: no match")))?;
             raw.replace(',', ".")
                 .parse::<i64>()
                 .map_err(|error| fail(format!("int `{pattern}`: `{raw}`: {error}")))
-        },
-    );
+        });
 
-    engine.register_fn(
-        "money_text",
-        |doc: &mut DocCtx, raw: &str| -> Result<i64, Box<EvalAltResult>> {
+        methods.add_method("money_text", |_, this, raw: String| {
             if raw.trim().is_empty() {
                 return Err(fail("money_text(): the value is empty"));
             }
-            parse_decimal(raw, doc.number, 2).map_err(fail)
-        },
-    );
+            parse_decimal(&raw, this.number, 2).map_err(fail)
+        });
 
-    engine.register_fn(
-        "date_text",
-        |_doc: &mut DocCtx,
-         raw: &str,
-         formats: Array,
-         locale: &str|
-         -> Result<String, Box<EvalAltResult>> {
-            parse_date(raw, &format_vec(formats), locale)
-                .map(|date| date.format("%Y-%m-%d").to_string())
-                .map_err(fail)
-        },
-    );
+        methods.add_method(
+            "date_text",
+            |_, _this, (raw, formats, locale): (String, Vec<String>, String)| {
+                parse_date(&raw, &formats, &locale)
+                    .map(|date| date.format("%Y-%m-%d").to_string())
+                    .map_err(fail)
+            },
+        );
 
-    engine.register_fn(
-        "month",
-        |doc: &mut DocCtx, label: &str| -> Result<Map, Box<EvalAltResult>> {
-            let (start, end) = month_period(&doc.text, label).map_err(fail)?;
-            let mut map = Map::new();
-            map.insert(
-                "start".into(),
-                Dynamic::from(start.format("%Y-%m-%d").to_string()),
-            );
-            map.insert(
-                "end".into(),
-                Dynamic::from(end.format("%Y-%m-%d").to_string()),
-            );
+        methods.add_method("month", |lua, this, label: String| {
+            let (start, end) = month_period(&this.text, &label).map_err(fail)?;
+            let map = lua.create_table()?;
+            map.set("start", start.format("%Y-%m-%d").to_string())?;
+            map.set("end", end.format("%Y-%m-%d").to_string())?;
             Ok(map)
-        },
-    );
+        });
+    }
+}
 
-    // Line helpers.
+impl UserData for LineObj {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("text", |_, this| Ok(this.text.clone()));
+        fields.add_field_method_get("page", |_, this| Ok(this.page));
+        fields.add_field_method_get("y", |_, this| Ok(this.y));
+    }
 
-    engine.register_fn("cell", |line: &mut LineObj, x0: f64, x1: f64| {
-        collapse(&line.runs_in(x0, x1).join(""))
-    });
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("cell", |_, this, (x0, x1): (f64, f64)| {
+            Ok(collapse(&this.runs_in(x0, x1).join("")))
+        });
 
-    engine.register_fn("words", |line: &mut LineObj, x0: f64, x1: f64| {
-        collapse(&line.runs_in(x0, x1).join(" "))
-    });
+        methods.add_method("words", |_, this, (x0, x1): (f64, f64)| {
+            Ok(collapse(&this.runs_in(x0, x1).join(" ")))
+        });
 
-    engine.register_fn(
-        "matches",
-        |line: &mut LineObj, pattern: &str, x0: f64, x1: f64| -> Result<bool, Box<EvalAltResult>> {
-            let cell = collapse(&line.runs_in(x0, x1).join(""));
-            Ok(regex(pattern)?.is_match(&cell))
-        },
-    );
+        methods.add_method(
+            "matches",
+            |_, this, (pattern, x0, x1): (String, f64, f64)| {
+                let cell = collapse(&this.runs_in(x0, x1).join(""));
+                Ok(regex(&pattern)?.is_match(&cell))
+            },
+        );
 
-    engine.register_fn(
-        "contains",
-        |line: &mut LineObj, needle: &str, x0: f64, x1: f64| {
-            collapse(&line.runs_in(x0, x1).join("")).contains(needle)
-        },
-    );
+        methods.add_method(
+            "contains",
+            |_, this, (needle, x0, x1): (String, f64, f64)| {
+                Ok(collapse(&this.runs_in(x0, x1).join("")).contains(&needle))
+            },
+        );
 
-    engine.register_fn(
-        "money",
-        |line: &mut LineObj, x0: f64, x1: f64| -> Result<i64, Box<EvalAltResult>> {
-            let cell = collapse(&line.runs_in(x0, x1).join(""));
+        methods.add_method("money", |_, this, (x0, x1): (f64, f64)| {
+            let cell = collapse(&this.runs_in(x0, x1).join(""));
             if cell.is_empty() {
                 return Err(fail("money(): the cell is empty"));
             }
-            parse_decimal(&cell, line.number, 2).map_err(fail)
-        },
-    );
+            parse_decimal(&cell, this.number, 2).map_err(fail)
+        });
 
-    engine.register_fn(
-        "money_any",
-        |line: &mut LineObj, x0: f64, x1: f64| -> Dynamic {
-            let cell = collapse(&line.runs_in(x0, x1).join(""));
+        methods.add_method("money_any", |_, this, (x0, x1): (f64, f64)| {
+            let cell = collapse(&this.runs_in(x0, x1).join(""));
             if cell.is_empty() {
-                return Dynamic::UNIT;
+                return Ok(None);
             }
-            match parse_decimal(&cell, line.number, 2) {
-                Ok(value) => Dynamic::from(value),
-                Err(_) => Dynamic::UNIT,
-            }
-        },
-    );
+            Ok(parse_decimal(&cell, this.number, 2).ok())
+        });
+    }
 }
 
 /// What `parse_statement(doc)` returns.
@@ -354,12 +313,18 @@ pub fn parse(
     origin: Option<String>,
 ) -> Result<Vec<Transaction>, String> {
     let doc = DocCtx::build(document, &script.meta);
-    let value: Dynamic = executor
-        .call(&script.ast, "parse_statement", (doc,))
+    let doc = executor
+        .lua()
+        .create_userdata(doc)
+        .map_err(|error| format!("parse_statement: {error}"))?;
+    let value = executor
+        .call(script, "parse_statement", doc)
         .map_err(|error| describe_runtime_error("parse_statement", &error))?;
 
-    let observed: ObservedStatement = rhai::serde::from_dynamic(&value)
-        .map_err(|error| format!("parse_statement must return a statement map: {error}"))?;
+    let observed: ObservedStatement = executor
+        .lua()
+        .from_value(value)
+        .map_err(|error| format!("parse_statement must return a statement table: {error}"))?;
 
     let (start, end) = period(&observed.period)?;
     check_page_count(observed.pages, document)?;
@@ -718,43 +683,45 @@ mod tests {
     }
 
     const SCRIPT: &str = r#"
-fn meta() {
-    #{ bank: "test", currency: "IDR", offset: "+07:00", number: "en", api: 1, version: 1 }
-}
+function meta()
+    return { bank = "test", currency = "IDR", offset = "+07:00", number = "en", api = 2, version = 1 }
+end
 
-fn parse_statement(doc) {
-    let period = doc.month("Period");
-    let rows = [];
-    for line in doc.lines() {
-        if !line.matches(`^\d{2}/\d{2}$`, 0.0, 10.0) { continue; }
-        let description = line.cell(10.0, 40.0);
-        if description == "Opening" { continue; }
-        rows.push(#{
-            date: line.cell(0.0, 10.0),
-            description: description,
-            amount: line.money(40.0, 60.0),
-            out: line.cell(60.0, 70.0) == "D",
-            balance: line.money_any(70.0, 100.0),
-        });
+function parse_statement(doc)
+    local period = doc:month("Period")
+    local rows = {}
+    for _, line in ipairs(doc:lines()) do
+        if line:matches([=[^\d{2}/\d{2}$]=], 0.0, 10.0) then
+            local description = line:cell(10.0, 40.0)
+            if description ~= "Opening" then
+                rows[#rows + 1] = {
+                    date = line:cell(0.0, 10.0),
+                    description = description,
+                    amount = line:money(40.0, 60.0),
+                    out = line:cell(60.0, 70.0) == "D",
+                    balance = line:money_any(70.0, 100.0),
+                }
+            end
+        end
+    end
+    return {
+        period = period,
+        sections = { {
+            key = "savings",
+            opening = doc:money([=[Opening\s*:\s*([\d.,]+)]=]),
+            closing = doc:money([=[Closing\s*:\s*([\d.,]+)]=]),
+            total_credit = doc:money([=[Credits\s*:\s*([\d.,]+)]=]),
+            total_debit = doc:money([=[Debits\s*:\s*([\d.,]+)]=]),
+            rows = rows,
+        } },
     }
-    #{
-        period: period,
-        sections: [#{
-            key: "savings",
-            opening: doc.money(`Opening\s*:\s*([\d.,]+)`),
-            closing: doc.money(`Closing\s*:\s*([\d.,]+)`),
-            total_credit: doc.money(`Credits\s*:\s*([\d.,]+)`),
-            total_debit: doc.money(`Debits\s*:\s*([\d.,]+)`),
-            rows: rows,
-        }],
-    }
-}
+end
 "#;
 
     fn script() -> (crate::engine::Script, Executor) {
         let engine = crate::engine::engine();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("parser.rhai");
+        let path = dir.path().join(crate::engine::SCRIPT_FILE);
         std::fs::write(&path, SCRIPT).unwrap();
         let script = crate::engine::Script::load(&engine, &path, "test.statement".into()).unwrap();
         drop(dir);

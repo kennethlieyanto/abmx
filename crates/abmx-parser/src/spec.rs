@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use abmx_tx::{currency_exponent, Kind};
 use chrono::FixedOffset;
-use rhai::Dynamic;
+use mlua::{Lua, LuaSerdeExt, Value};
 use serde::Deserialize;
 
 use crate::util::NumberStyle;
@@ -13,7 +13,7 @@ use crate::util::NumberStyle;
 ///
 /// Bump this only when the functions a script may call change in a way that
 /// breaks existing scripts. `spec_version` in the old TOML format is gone.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// Which entry point a parser implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -71,7 +71,7 @@ struct RawMeta {
     kind: Kind,
     #[serde(default = "one")]
     version: u32,
-    #[serde(default = "one")]
+    #[serde(default = "api_version")]
     api: u32,
     #[serde(default = "yes")]
     enabled: bool,
@@ -95,6 +95,10 @@ fn one() -> u32 {
     1
 }
 
+fn api_version() -> u32 {
+    API_VERSION
+}
+
 fn yes() -> bool {
     true
 }
@@ -107,9 +111,10 @@ impl Meta {
     }
 
     /// Deserialize and validate `meta()` for a parser with a known entry point.
-    pub fn from_dynamic(value: &Dynamic, input: InputKind, id: &str) -> Result<Self, String> {
-        let raw: RawMeta = rhai::serde::from_dynamic(value)
-            .map_err(|error| format!("meta() must return a map: {error}"))?;
+    pub fn from_lua(lua: &Lua, value: Value, input: InputKind, id: &str) -> Result<Self, String> {
+        let raw: RawMeta = lua
+            .from_value(value)
+            .map_err(|error| format!("meta() must return a table: {error}"))?;
 
         if raw.bank.trim().is_empty() {
             return Err("meta.bank must not be empty".to_owned());
@@ -183,6 +188,6 @@ pub struct SpecSummary {
     pub bank: String,
     pub kind: Kind,
     pub input: &'static str,
-    /// The `parser.rhai` file this parser was loaded from.
+    /// The `parser.lua` file this parser was loaded from.
     pub file: PathBuf,
 }

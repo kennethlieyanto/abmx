@@ -1,14 +1,14 @@
 # Authoring a receipt parser
 
 A receipt parser turns one transaction email (`.eml`) into one or more
-transactions. It is a Rhai script at `<corpus>/<id>/parser.rhai`; the directory
+transactions. It is a Lua script at `<corpus>/<id>/parser.lua`; the directory
 name is the parser id. The corpus is normally `~/.config/abmx/parsers/` (see
 `[general].parsers`). The host owns identity, the email offset, and the `strict`
 verdict; the script only reads blocks.
 
-The script never inspects the sender or subject. Routing is explicit: gmailctl
-applies `receipt/<id>` and `[receipts.accounts]` maps that id to a ledger
-account.
+The script never inspects the sender or subject. Routing is explicit: the mail
+carries a `receipt/<id>` label and `[receipts.accounts]` maps that id to a
+ledger account.
 
 ## Loop
 
@@ -20,15 +20,15 @@ account.
 3. **Confirm one template.** If a label's samples differ in shape, stop: the
    label is mislabeled. Do not write a parser that guesses.
 4. **Pick the id.** `receipt/example-qris` becomes `example-qris`.
-5. **Scaffold.** `abmx parser init example-qris` writes `parser.rhai` and
-   `fixtures/`.
+5. **Scaffold.** `abmx parser init example-qris` writes `parser.lua`,
+   `abmx-api.lua`, and `fixtures/`.
 6. **Write `meta()`.** Fill `bank`, `currency`, `kind`, and `labels`. `labels`
    must contain every constant label block in document order, including ones you
    do not extract.
 7. **Write `parse_mail(ctx)`.** Start with `amount` and `occurred_at`; add
    optional fields only where the samples prove them. Prefer `money_regex_in`
    when a region holds several numbers, and `strip_spaces` for grouped
-   references.
+   references. Methods use `:` and block indexes are 1-based.
 8. **Status.** Map the printed words exactly. There is no subject-based status.
 9. **Verify.** Copy the samples to `fixtures/01.eml`, `02.eml`, … and run
    `abmx parser check --parser <id> --parsers <corpus>` until all are `strict`.
@@ -37,28 +37,29 @@ account.
 
 ## Parser contract
 
-```rhai
-fn meta() {
-    #{
-        bank: "example",
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        number: "id",          // id: 1.234,56   en: 1,234.56
-        kind: "purchase",      // decides the sign
-        labels: ["Total Payment", "Merchant", "Transaction Date"],
-        api: 1,
-        version: 1,            // bump when behaviour changes
+```lua
+function meta()
+    return {
+        bank = "example",
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        number = "id",          -- id: 1.234,56   en: 1,234.56
+        kind = "purchase",      -- decides the sign
+        labels = { "Total Payment", "Merchant", "Transaction Date" },
+        api = 2,
+        version = 1,            -- bump when behaviour changes
     }
-}
+end
 
-fn parse_mail(ctx) {
-    #{
-        amount: ctx.money_regex_in("Total Payment", `\d[0-9.,]*`, "id"),
-        occurred_at: ctx.datetime_in("Transaction Date", ["%d %b %Y %H:%M:%S"], "id"),
-        counterparty: ctx.text_in("Merchant"),
+---@param ctx AbmxMailCtx
+function parse_mail(ctx)
+    return {
+        amount = ctx:money_regex_in("Total Payment", [=[\d[0-9.,]*]=], "id"),
+        occurred_at = ctx:datetime_in("Transaction Date", { "%d %b %Y %H:%M:%S" }, "id"),
+        counterparty = ctx:text_in("Merchant"),
     }
-}
+end
 ```
 
 `bank` and `currency` are required. `number` is `en` (default) or `id`. `kind`
@@ -77,43 +78,49 @@ merges two regions, an extra label splits a value. `offset` defaults to
 | `ctx.offset` | the email's offset, e.g. `+07:00` |
 | `ctx.blocks` | every block as an array of strings |
 | `ctx.text` | all blocks joined with spaces |
-| `ctx.has_label(label)` | whether the label appears |
-| `ctx.region(label)` | the label's region as an array of strings |
-| `ctx.text_in(label)` | the region collapsed to one string |
-| `ctx.block_in(label, n)` | the Nth block of the region (0-based) |
-| `ctx.regex_in(label, pattern)` | first capture in the joined region |
-| `ctx.per_block(label, pattern)` | first block that matches |
-| `ctx.matches_in(label, pattern)` | boolean |
-| `ctx.money_in(label, style)` | region parsed as money, in minor units |
-| `ctx.money_regex_in(label, pattern, style)` | capture parsed as money |
-| `ctx.money(raw, style)` | arbitrary text parsed as money |
-| `ctx.datetime_in(label, formats, locale)` | `YYYY-MM-DDTHH:MM:SS` |
-| `ctx.date_in(label, formats, locale)` | `YYYY-MM-DD` |
-| `ctx.time_in(label, formats)` | `HH:MM:SS` |
+| `ctx:has_label(label)` | whether the label appears |
+| `ctx:region(label)` | the label's region as an array of strings |
+| `ctx:text_in(label)` | the region collapsed to one string |
+| `ctx:block_in(label, n)` | the Nth block of the region (1-based) |
+| `ctx:regex_in(label, pattern)` | first capture in the joined region |
+| `ctx:per_block(label, pattern)` | first block that matches |
+| `ctx:matches_in(label, pattern)` | boolean |
+| `ctx:money_in(label, style)` | region parsed as money, in minor units |
+| `ctx:money_regex_in(label, pattern, style)` | capture parsed as money |
+| `ctx:money(raw, style)` | arbitrary text parsed as money |
+| `ctx:datetime_in(label, formats, locale)` | `YYYY-MM-DDTHH:MM:SS` |
+| `ctx:date_in(label, formats, locale)` | `YYYY-MM-DD` |
+| `ctx:time_in(label, formats)` | `HH:MM:SS` |
 | `date_text(raw, formats, locale)` | parse a captured date string |
 | `time_text(raw, formats)` | parse a captured time string |
 | `strip_spaces(raw)` | remove all whitespace |
 
+Patterns are Rust `regex`, not Lua patterns. Write them in `[[...]]` or
+`[=[...]=]` long strings; `%d` is a Lua pattern and will not match a digit.
 Captures prefer the first named group, then group 1, then the whole match. The
 `*_in` date helpers try the whole region and every token window, so
-`13 Sep 2026 12:44:09 WIB` parses with `["%d %b %Y %H:%M:%S"]`.
+`13 Sep 2026 12:44:09 WIB` parses with `{ "%d %b %Y %H:%M:%S" }`.
 
 ## Returning rows
 
-Return a map, or an array of maps when one email holds several transactions:
+Return a table, or an array of tables when one email holds several
+transactions:
 
-```rhai
-fn parse_mail(ctx) {
-    [#{
-        amount: ctx.money_in("Charge 1", "id"),
-        occurred_at: ctx.datetime_in("Date", ["%d/%m/%Y %H:%M"], "en"),
-        counterparty: "First",
-    }, #{
-        amount: ctx.money_in("Charge 2", "id"),
-        occurred_at: ctx.datetime_in("Date", ["%d/%m/%Y %H:%M"], "en"),
-        counterparty: "Second",
-    }]
-}
+```lua
+function parse_mail(ctx)
+    return {
+        {
+            amount = ctx:money_in("Charge 1", "id"),
+            occurred_at = ctx:datetime_in("Date", { "%d/%m/%Y %H:%M" }, "en"),
+            counterparty = "First",
+        },
+        {
+            amount = ctx:money_in("Charge 2", "id"),
+            occurred_at = ctx:datetime_in("Date", { "%d/%m/%Y %H:%M" }, "en"),
+            counterparty = "Second",
+        },
+    }
+end
 ```
 
 | Key | Required | Notes |
@@ -128,7 +135,7 @@ fn parse_mail(ctx) {
 | `reference_id` | no | bank reference |
 | `channel` | no | `QRIS`, `Transfer`, ... |
 | `description` | no | free text |
-| `extra` | no | map of named extra fields |
+| `extra` | no | table of named extra fields |
 | `warnings` | no | non-empty makes the row heuristic |
 
 ## Money, dates, identity
@@ -182,7 +189,7 @@ failed. Done means every fixture is `strict`.
   a script.
 - **Not bumping `version`.** Reusing a version after a behaviour change makes
   historical rows indistinguishable.
-- **Unknown host function.** Rhai is dynamically typed, so a typo fails at the
+- **Unknown host function.** Lua is dynamically typed, so a typo fails at the
   call site. `abmx parser check` executes every fixture; run it.
 
 ## Routing

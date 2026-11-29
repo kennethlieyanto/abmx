@@ -45,12 +45,12 @@ config:
 
 parsers:
   # Existing ConfigMap whose keys are parser ids and whose values are that
-  # parser's config.toml. abmx ships no parser corpus, so a working sync needs
+  # parser's Lua script. abmx ships no parser corpus, so a working sync needs
   # this (or an equivalent corpus mounted through extraVolumes/extraEnv).
   existingConfigMap: ""
   mountPath: /etc/abmx/parsers
   # Used by the init container that expands the flat ConfigMap keys into
-  # <id>/config.toml directories.
+  # <id>/parser.lua directories.
   assembleImage: busybox:1.36
   assemblePullPolicy: IfNotPresent
 

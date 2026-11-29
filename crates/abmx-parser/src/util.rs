@@ -1,6 +1,6 @@
 //! Shared parsing helpers: money, dates, labels.
 //!
-//! These are bank-agnostic. Everything bank-specific lives in `parser.rhai`.
+//! These are bank-agnostic. Everything bank-specific lives in `parser.lua`.
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use regex::Regex;

@@ -5,7 +5,7 @@ description: Two foundations, one pipeline, and why parsers are sandboxed script
 
 `abmx` is one project with two foundations and one pipeline.
 
-- **Parsing** is script-extensible: a new bank is a `parser.rhai` loaded at
+- **Parsing** is script-extensible: a new bank is a `parser.lua` loaded at
   runtime, no rebuild.
 - **Syncing** is code-extensible: a new mailbox or ledger is a crate and a trait
   implementation.
@@ -29,7 +29,7 @@ mechanism would be worse than keeping them apart.
 └───────────────────────▲─────────────────────────┘
                         │
 ┌────────────────── parser foundation ─────────────┐
-│  abmx-parser  discovery · routing · Rhai host    │
+│  abmx-parser  discovery · routing · Lua host     │
 │  abmx-mail    MIME + HTML → blocks               │
 │  abmx-doc     PDF → positioned lines             │
 │  abmx-tx      the Transaction contract           │
@@ -209,7 +209,7 @@ trait; one is a guess.
 
 ## Adding a parser
 
-No core code. Write `<corpus>/<id>/parser.rhai`, add samples under
+No core code. Write `<corpus>/<id>/parser.lua`, add samples under
 `<corpus>/<id>/fixtures/`, and run
 `abmx parser check --parser <id> --parsers <corpus>`. The useful commands are
 `parser init`, `dump`, `explain`, `lint`, and `check`. See the
@@ -246,4 +246,4 @@ migration, not a silent reinterpretation of old rows.
 - A parser DSL. The script *is* the extension language; the host API is
   deliberately small and versioned.
 - Bank knowledge in the core. Verification is bank-agnostic; columns, labels,
-  periods, and markers live in `parser.rhai`.
+  periods, and markers live in `parser.lua`.

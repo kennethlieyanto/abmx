@@ -89,7 +89,7 @@ fn dir_id(dir: &Path) -> Option<String> {
 
 /// Verify one candidate parser against a file or directory of `.eml` samples.
 ///
-/// `spec` may be a parser directory (`<corpus>/<id>/`) or a `parser.rhai`. The
+/// `spec` may be a parser directory (`<corpus>/<id>/`) or a `parser.lua`. The
 /// parser id is the directory name; pass `id` when the candidate lives in a
 /// scratch directory that is not named after the parser.
 ///
@@ -97,8 +97,12 @@ fn dir_id(dir: &Path) -> Option<String> {
 /// never modified and the candidate cannot be shadowed by a sibling with the
 /// same id.
 pub fn verify(spec: &Path, id: Option<&str>, input: Option<&Path>) -> Result<VerifyReport> {
+    if spec.extension().and_then(|ext| ext.to_str()) == Some("rhai") {
+        bail!("`parser.rhai` is no longer supported; rename it to `parser.lua` and port it to Lua");
+    }
+
     let (spec_file, spec_dir) = if spec.is_dir() {
-        (spec.join("parser.rhai"), spec.to_path_buf())
+        (spec.join(abmx_parser::SCRIPT_FILE), spec.to_path_buf())
     } else {
         (
             spec.to_path_buf(),
@@ -135,7 +139,7 @@ pub fn verify(spec: &Path, id: Option<&str>, input: Option<&Path>) -> Result<Ver
     let dir = tempfile::tempdir().context("creating a temporary parser corpus")?;
     let candidate = dir.path().join(&id);
     std::fs::create_dir_all(&candidate).context("creating the candidate parser directory")?;
-    std::fs::write(candidate.join("parser.rhai"), &text)
+    std::fs::write(candidate.join(abmx_parser::SCRIPT_FILE), &text)
         .context("writing the candidate spec into the temporary corpus")?;
 
     let (parser, _) = abmx_parser::Parser::load(&abmx_parser::Options {

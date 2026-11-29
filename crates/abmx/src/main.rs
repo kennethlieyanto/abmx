@@ -2307,41 +2307,41 @@ mod tests {
     use super::*;
 
     const MAIL_PARSER: &str = r#"
-fn meta() {
-    #{
-        bank: "example",
-        currency: "USD",
-        tz: "UTC",
-        offset: "+00:00",
-        number: "en",
-        kind: "purchase",
-        labels: ["Amount"],
-        api: 1,
-        version: 1,
+function meta()
+    return {
+        bank = "example",
+        currency = "USD",
+        tz = "UTC",
+        offset = "+00:00",
+        number = "en",
+        kind = "purchase",
+        labels = { "Amount" },
+        api = 2,
+        version = 1,
     }
-}
+end
 
-fn parse_mail(ctx) {
-    #{ amount: ctx.money_in("Amount", "en") }
-}
+function parse_mail(ctx)
+    return { amount = ctx:money_in("Amount", "en") }
+end
 "#;
 
     const STATEMENT_PARSER: &str = r#"
-fn meta() {
-    #{
-        bank: "example",
-        currency: "IDR",
-        tz: "Asia/Jakarta",
-        offset: "+07:00",
-        number: "en",
-        api: 1,
-        version: 1,
+function meta()
+    return {
+        bank = "example",
+        currency = "IDR",
+        tz = "Asia/Jakarta",
+        offset = "+07:00",
+        number = "en",
+        api = 2,
+        version = 1,
     }
-}
+end
 
-fn parse_statement(doc) {
-    #{ period: doc.month("PERIODE"), sections: [] }
-}
+function parse_statement(doc)
+    return { period = doc:month("PERIODE"), sections = {} }
+end
 "#;
 
     fn accounts(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -2359,7 +2359,7 @@ fn parse_statement(doc) {
         ] {
             let dir = corpus.join(id);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("parser.rhai"), source).unwrap();
+            std::fs::write(dir.join("parser.lua"), source).unwrap();
         }
         let (parser, _) = abmx_parser::Parser::load(&abmx_parser::Options {
             parsers: vec![corpus],

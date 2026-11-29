@@ -207,15 +207,7 @@ fn resolve_config_path(explicit: Option<&Path>) -> PathBuf {
         return PathBuf::from(path);
     }
 
-    let xdg = paths::xdg_config_dir().join("abmx/config.toml");
-    if xdg.exists() {
-        return xdg;
-    }
-    let cwd = PathBuf::from("abmx.toml");
-    if cwd.exists() {
-        return cwd;
-    }
-    xdg
+    paths::xdg_config_dir().join("abmx/config.toml")
 }
 
 fn interrupted(error: &anyhow::Error) -> bool {

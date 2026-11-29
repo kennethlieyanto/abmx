@@ -35,8 +35,7 @@ const EXIT_FAILED: i32 = 2;
                   in code and never guesses an account mapping."
 )]
 struct Cli {
-    /// Config file. Defaults to $ABMX_CONFIG, then the XDG config dir, then
-    /// ./abmx.toml.
+    /// Config file. Defaults to $ABMX_CONFIG, then the XDG config dir.
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 

@@ -37,12 +37,18 @@ since  = 2026-11-01          # history window; omit to scan everything
 
 ## Resolution order
 
-`--config` → `$ABMX_CONFIG` → `$XDG_CONFIG_HOME/abmx/config.toml` →
-`./abmx.toml`. Relative paths resolve against the config file's directory.
+Config file, lowest to highest precedence:
 
-`abmx` never reads the working directory for parsers. Parser discovery is
-`--parsers` → `$ABMX_PARSERS` → `~/.config/abmx/parsers/` →
-`/etc/abmx/parsers/`. Run `abmx parser paths` to see the chain.
+1. `$XDG_CONFIG_HOME/abmx/config.toml`
+2. `$ABMX_CONFIG`
+3. `--config <path>`
+
+Parser corpus, lowest to highest precedence:
+
+1. `/etc/abmx/parsers/`
+2. `$XDG_CONFIG_HOME/abmx/parsers/`
+3. `$ABMX_PARSERS`
+4. `--parsers <dir>`
 
 ## Labels
 

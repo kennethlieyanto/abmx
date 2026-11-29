@@ -3,11 +3,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 /// `--config` → `$ABMX_CONFIG` → `$XDG_CONFIG_HOME/abmx/config.toml` →
-/// `~/.config/abmx/config.toml` → `./abmx.toml`.
+/// `~/.config/abmx/config.toml`.
 ///
 /// The order mirrors `abmx-parser`'s parser discovery: explicit first, then user
-/// config, then the working directory, and an error that lists what was tried
-/// instead of silently using a default.
+/// config, and an error that lists what was tried instead of silently using a
+/// default. The working directory is never a config source.
 pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         if !path.exists() {
@@ -27,27 +27,16 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
         return Ok(path);
     }
 
-    let candidates = vec![
-        xdg_config_dir().join("abmx/config.toml"),
-        PathBuf::from("abmx.toml"),
-    ];
-
-    for candidate in &candidates {
-        if candidate.exists() {
-            return Ok(candidate.clone());
-        }
+    let candidate = xdg_config_dir().join("abmx/config.toml");
+    if candidate.exists() {
+        return Ok(candidate);
     }
 
-    let tried = candidates
-        .iter()
-        .map(|candidate| format!("  {}", candidate.display()))
-        .collect::<Vec<_>>()
-        .join("\n");
-
     bail!(
-        "no config found; tried:\n{tried}\n\n\
+        "no config found; tried:\n  {}\n\n\
          Run `abmx setup` to write a starter config and finish the interactive \
-         quickstart."
+         quickstart.",
+        candidate.display()
     )
 }
 

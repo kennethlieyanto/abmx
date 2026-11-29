@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use abmx::authoring;
 use abmx::config::Config;
+use abmx::config_edit::{write_secret_file, ConfigDocument};
+use abmx::credentials;
 use abmx::fetchers::DirFetcher;
 use abmx::labels;
 use abmx::paths;
@@ -269,14 +271,19 @@ enum AuthCommand {
         allow_missing_client_secret: bool,
     },
 
-    /// Install an exported bundle at the configured token path.
+    /// Import credentials for Gmail.
     ///
-    /// No browser or OAuth flow is needed on the target machine.
+    /// Accepts either a bundle written by `abmx auth export` or the OAuth
+    /// client JSON downloaded from Google Cloud Console. A bundle carries a
+    /// refresh token and is installed at the configured token path. Google's
+    /// client JSON has no token yet: it is copied next to the config,
+    /// `[fetch.gmail].credentials_file` is set, and `abmx auth login` finishes
+    /// the job.
     Import {
-        /// Bundle to read. `-` reads stdin.
+        /// Bundle or OAuth client JSON to read. `-` reads stdin.
         #[arg(long, value_name = "FILE")]
         file: PathBuf,
-        /// Overwrite an existing token file.
+        /// Overwrite an existing token file, client file, or credentials_file.
         #[arg(long)]
         force: bool,
     },
@@ -679,29 +686,49 @@ fn auth_export(
 }
 
 fn auth_import(settings: &Settings, file: &Path, force: bool) -> Result<i32> {
-    let (config, base, _) = load_config(settings)?;
+    let (config, base, config_path) = load_config(settings)?;
+    let text = read_import_file(file)?;
 
-    let text = if file == Path::new("-") {
+    // One command, two shapes. A bundle (from `abmx auth export`) parses as
+    // `Credentials` and carries a refresh token. Google's downloaded client
+    // JSON nests the same id/secret under `installed` or `web` and has no
+    // token, so a failed bundle parse is not fatal until the client parse also
+    // fails.
+    match serde_json::from_str::<Credentials>(&text) {
+        Ok(bundle) if !bundle.refresh_token.trim().is_empty() => {
+            import_bundle(&config, &base, bundle, force)
+        }
+        Ok(_) => bail!("the bundle has no refresh_token"),
+        Err(bundle_error) => match credentials::parse_google_client(&text) {
+            Ok(client) => import_google_client(&config, &base, &config_path, &client, force),
+            Err(client_error) => bail!(
+                "not a Gmail credential bundle ({bundle_error}) and not a Google OAuth \
+                 client JSON ({client_error}).\n\
+                 expected `abmx auth export` output or the JSON downloaded from \
+                 Google Cloud Console"
+            ),
+        },
+    }
+}
+
+fn read_import_file(file: &Path) -> Result<String> {
+    if file == Path::new("-") {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-            .context("reading the credential bundle from stdin")?;
-        text
+            .context("reading the credentials from stdin")?;
+        Ok(text)
     } else {
         std::fs::read_to_string(file)
-            .with_context(|| format!("reading the credential bundle {}", file.display()))?
-    };
+            .with_context(|| format!("reading the credentials {}", file.display()))
+    }
+}
 
-    let bundle: Credentials =
-        serde_json::from_str(&text).context("parsing the credential bundle")?;
-
+fn import_bundle(config: &Config, base: &Path, bundle: Credentials, force: bool) -> Result<i32> {
     if bundle.client_id.trim().is_empty() {
         bail!("the bundle has no client_id");
     }
-    if bundle.refresh_token.trim().is_empty() {
-        bail!("the bundle has no refresh_token");
-    }
 
-    let store = TokenStore::new(config.gmail_token_path(&base));
+    let store = TokenStore::new(config.gmail_token_path(base));
     if store.path().exists() && !force {
         bail!(
             "{} already exists; pass --force to overwrite",
@@ -718,6 +745,55 @@ fn auth_import(settings: &Settings, file: &Path, force: bool) -> Result<i32> {
         );
     }
 
+    Ok(EXIT_OK)
+}
+
+fn import_google_client(
+    config: &Config,
+    base: &Path,
+    config_path: &Path,
+    client: &credentials::GoogleClient,
+    force: bool,
+) -> Result<i32> {
+    let destination = base.join(credentials::GMAIL_CLIENT_FILE);
+
+    // Do not silently re-point a config that already names another client file.
+    if let Some(current) = config
+        .fetch
+        .gmail
+        .as_ref()
+        .and_then(|gmail| gmail.credentials_file.as_deref())
+    {
+        let resolved = paths::resolve_path(base, current);
+        if resolved != destination && !force {
+            bail!(
+                "{} already sets [fetch.gmail].credentials_file to {}; \
+                 pass --force to point it at {}",
+                config_path.display(),
+                current.display(),
+                credentials::GMAIL_CLIENT_FILE
+            );
+        }
+    }
+
+    if destination.exists() && !force {
+        bail!(
+            "{} already exists; pass --force to overwrite",
+            destination.display()
+        );
+    }
+
+    write_secret_file(&destination, &client.to_json()?)?;
+
+    let mut doc = ConfigDocument::open_or_template(config_path)?;
+    doc.set_gmail_credentials_file(credentials::GMAIL_CLIENT_FILE)?;
+    // `credentials_file` is authoritative for the client id; a stale or
+    // placeholder literal in the file would silently win.
+    doc.remove(&["fetch", "gmail", "client_id"])?;
+    doc.save()?;
+
+    println!("installed Gmail OAuth client at {}", destination.display());
+    println!("next: `abmx auth login`");
     Ok(EXIT_OK)
 }
 

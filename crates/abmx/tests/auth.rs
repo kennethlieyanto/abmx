@@ -5,6 +5,17 @@ use std::process::{Command, Stdio};
 
 use abmx_gmail::{Credentials, TokenStore};
 
+const GOOGLE_CLIENT: &str = r#"{
+  "installed": {
+    "client_id": "gcp-client-id.apps.googleusercontent.com",
+    "project_id": "abmx-test",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "client_secret": "gcp-client-secret",
+    "redirect_uris": ["http://localhost"]
+  }
+}"#;
+
 fn config(dir: &Path, token: &str) -> PathBuf {
     let path = dir.join("config.toml");
     std::fs::write(
@@ -172,6 +183,128 @@ fn the_gmail_alias_still_reaches_login() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("--manual"), "{stdout}");
+}
+
+#[test]
+fn import_installs_googles_client_json_and_points_the_config_at_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "credentials.json");
+    let source = dir.path().join("client_secret_test.json");
+    std::fs::write(&source, GOOGLE_CLIENT).unwrap();
+
+    let output = run(
+        &config,
+        &["auth", "import", "--file", source.to_str().unwrap()],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let installed = dir.path().join("gmail-client.json");
+    let client: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&installed).unwrap()).unwrap();
+    assert_eq!(
+        client["client_id"],
+        "gcp-client-id.apps.googleusercontent.com"
+    );
+    assert_eq!(client["client_secret"], "gcp-client-secret");
+    assert!(client.get("project_id").is_none(), "{client}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        text.contains("credentials_file = \"gmail-client.json\""),
+        "{text}"
+    );
+    // The Google client file is now authoritative for the id.
+    assert!(!text.contains("client_id"), "{text}");
+
+    // A second import does not clobber anything without --force.
+    let again = run(
+        &config,
+        &["auth", "import", "--file", source.to_str().unwrap()],
+    );
+    assert_eq!(again.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(stderr.contains("--force"), "{stderr}");
+}
+
+#[test]
+fn import_reads_googles_client_json_from_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "credentials.json");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_abmx"))
+        .arg("--config")
+        .arg(&config)
+        .args(["auth", "import", "--file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), GOOGLE_CLIENT.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.path().join("gmail-client.json").exists());
+}
+
+#[test]
+fn import_refuses_to_silently_repoint_credentials_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[fetch.gmail]
+credentials_file = "somewhere-else.json"
+
+[receipts]
+prefix = "receipt/"
+"#,
+    )
+    .unwrap();
+    let source = dir.path().join("client_secret_test.json");
+    std::fs::write(&source, GOOGLE_CLIENT).unwrap();
+
+    let output = run(
+        &path,
+        &["auth", "import", "--file", source.to_str().unwrap()],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("credentials_file"), "{stderr}");
+    assert!(stderr.contains("--force"), "{stderr}");
+}
+
+#[test]
+fn importing_something_else_names_both_accepted_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "credentials.json");
+    let source = dir.path().join("not-credentials.json");
+    std::fs::write(&source, r#"{"hello":"world"}"#).unwrap();
+
+    let output = run(
+        &config,
+        &["auth", "import", "--file", source.to_str().unwrap()],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("credential bundle"), "{stderr}");
+    assert!(stderr.contains("Google OAuth client JSON"), "{stderr}");
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -8,12 +8,27 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The client file abmx writes next to the config on import.
+pub const GMAIL_CLIENT_FILE: &str = "gmail-client.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GoogleClient {
     pub client_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
+}
+
+impl GoogleClient {
+    /// The canonical client file: only the two fields abmx reads.
+    ///
+    /// Google's download also carries `project_id`, `auth_uri`, `token_uri`,
+    /// and `redirect_uris`. Dropping them keeps the stored secret small and
+    /// makes the flat shape unambiguous.
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(self).context("serializing the OAuth client")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +96,16 @@ mod tests {
         "redirect_uris": ["http://localhost"]
       }
     }"#;
+
+    #[test]
+    fn serializes_only_the_fields_abmx_reads() {
+        let client = parse_google_client(DESKTOP).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&client.to_json().unwrap()).unwrap();
+        assert_eq!(value["client_id"], "123-abc.apps.googleusercontent.com");
+        assert_eq!(value["client_secret"], "shhh");
+        assert!(value.get("project_id").is_none(), "{value}");
+        assert!(value.get("redirect_uris").is_none(), "{value}");
+    }
 
     #[test]
     fn parses_a_desktop_client() {

@@ -32,7 +32,6 @@ pub struct Options {
     pub remap: bool,
 }
 
-const GMAIL_CLIENT_FILE: &str = "gmail-client.json";
 const ACTUAL_API_KEY_FILE: &str = "actual-api-key";
 const ACTUAL_SERVER_PASSWORD_FILE: &str = "actual-server-password";
 const ACTUAL_BUDGET_PASSWORD_FILE: &str = "actual-budget-password";
@@ -412,13 +411,13 @@ fn step_gmail(path: &Path, doc: &mut ConfigDocument, options: &Options) -> Resul
             .interact()?;
 
         let source = resolve_user_path(&entered);
-        let destination = base.join(GMAIL_CLIENT_FILE);
+        let destination = base.join(credentials::GMAIL_CLIENT_FILE);
         if source != destination {
             let bytes =
                 std::fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
             write_private_bytes(&destination, &bytes)?;
         }
-        doc.set_gmail_credentials_file(GMAIL_CLIENT_FILE)?;
+        doc.set_gmail_credentials_file(credentials::GMAIL_CLIENT_FILE)?;
         // `credentials_file` is authoritative for the client id; a stale or
         // placeholder `client_id` left in the file would silently win.
         doc.remove(&["fetch", "gmail", "client_id"])?;

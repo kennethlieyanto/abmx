@@ -9,11 +9,14 @@
 // reserved for the protocol (written with writeSync) and the library's own
 // output is silenced unless ABMX_ACTUAL_DEBUG=1.
 
-const { mkdirSync, writeSync } = require('node:fs');
+const { mkdirSync } = require('node:fs');
 const path = require('node:path');
 
+// Reserve the protocol stream before the library silences process.stdout.
+const stdoutWrite = process.stdout.write.bind(process.stdout);
+
 // The library narrates loads and syncs on stdout. Keep fd 1 for the protocol
-// (written with writeSync) and silence or forward everything else.
+// (written through the saved stream) and silence or forward everything else.
 if (process.env.ABMX_ACTUAL_DEBUG === '1') {
   process.stdout.write = process.stderr.write.bind(process.stderr);
 } else {
@@ -144,6 +147,13 @@ async function handle(request) {
   }
 }
 
+function writeAll(text) {
+  const payload = Buffer.from(text);
+  return new Promise((resolve, reject) => {
+    stdoutWrite(payload, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
 async function main() {
   let response;
   try {
@@ -165,14 +175,18 @@ async function main() {
     }
   }
 
-  // writeSync avoids interleaving with anything still buffered on stderr.
-  writeSync(1, `${JSON.stringify(response)}\n`);
+  // The saved stream handles pipe backpressure; writeSync would EAGAIN above
+  // 64 KiB when stdout is a non-blocking pipe.
+  await writeAll(`${JSON.stringify(response)}\n`);
 }
 
 main().then(
   () => process.exit(0),
-  (error) => {
-    writeSync(1, `${JSON.stringify({ ok: false, error: String(error) })}\n`);
-    process.exit(1);
+  async (error) => {
+    try {
+      await writeAll(`${JSON.stringify({ ok: false, error: String(error) })}\n`);
+    } finally {
+      process.exit(1);
+    }
   },
 );

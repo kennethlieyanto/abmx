@@ -8,6 +8,7 @@
       "release-type": "simple",
       "package-name": "abmx",
       "initial-version": "0.1.0",
+      "bump-minor-pre-major": true,
       "changelog-path": "CHANGELOG.md",
       "version-file": "version.txt",
       "extra-files": [

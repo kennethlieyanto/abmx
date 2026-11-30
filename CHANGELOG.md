@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.2.0](https://github.com/kennethlieyanto/abmx/compare/v0.1.0...v0.2.0) (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* **parser:** parser.rhai is no longer loaded; rename it to parser.lua, port the script to Lua, and set api = 2.
+
+### Features
+
+* make abmx auth login can recognize both abmx export format or gcp client secret json ([e74aa74](https://github.com/kennethlieyanto/abmx/commit/e74aa74673fdb6736f439f278b6a187ee21736e7))
+* **parser:** replace Rhai with Lua ([489db12](https://github.com/kennethlieyanto/abmx/commit/489db12dbd2dc00002afa565c6b1c83b55fe27a2))
+* **status:** mirror statements routes and fail unconfigured labels ([458f1cf](https://github.com/kennethlieyanto/abmx/commit/458f1cfd7678057cb03aecb98cc31c37ba9f5f38))
+
+
+### Bug Fixes
+
+* **actual:** flush large helper responses ([6b81825](https://github.com/kennethlieyanto/abmx/commit/6b818250f214d2416e7a39e0653a35c1e1dc03b2))
+* **config:** stop reading ./abmx.toml ([10d8e18](https://github.com/kennethlieyanto/abmx/commit/10d8e18d5a28c14ee5dc53cdd59679f6bff5317b))
+
 ## 0.1.0 (2026-11-23)
 
 

@@ -7,6 +7,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use abmx_core::{Sink, SinkAccount};
+use abmx_gmail::Since;
 use anyhow::{bail, Context, Result};
 use cliclack::{
     confirm, input, intro, log, multiselect, note, outro, outro_cancel, password, select, spinner,
@@ -255,38 +256,24 @@ fn step_history(path: &Path, doc: &mut ConfigDocument) -> Result<()> {
     log::step("History window")?;
     let (config, _) = reload(path)?;
     let current = config.receipts.since;
-    let today = chrono::Local::now().date_naive();
-    let days_ago = |days: i64| (today - chrono::Duration::days(days)).to_string();
 
     log::info(
-        "only mail on/after this date is imported; `abmx receipt samples` still takes the \
+        "only mail inside this window is imported; `abmx receipt samples` still takes the \
          newest messages for authoring",
     )?;
 
     let mut prompt = select("History window");
-    if let Some(date) = current {
+    if let Some(window) = current {
         prompt = prompt.item(
             "keep".to_owned(),
-            format!("Keep current ({date})"),
+            format!("Keep current ({window})"),
             "no change",
         );
     }
     prompt = prompt
-        .item(
-            "7".to_owned(),
-            "Last 7 days",
-            format!("since {}", days_ago(7)),
-        )
-        .item(
-            "30".to_owned(),
-            "Last 30 days",
-            format!("since {}", days_ago(30)),
-        )
-        .item(
-            "90".to_owned(),
-            "Last 90 days",
-            format!("since {}", days_ago(90)),
-        )
+        .item("7".to_owned(), "Last 7 days", "since 7d")
+        .item("30".to_owned(), "Last 30 days", "since 30d")
+        .item("90".to_owned(), "Last 90 days", "since 90d")
         .item(
             "all".to_owned(),
             "All history",
@@ -303,9 +290,9 @@ fn step_history(path: &Path, doc: &mut ConfigDocument) -> Result<()> {
     let choice: String = prompt.interact()?;
     let selected = match choice.as_str() {
         "keep" => current,
-        "7" => Some(today - chrono::Duration::days(7)),
-        "30" => Some(today - chrono::Duration::days(30)),
-        "90" => Some(today - chrono::Duration::days(90)),
+        "7" => Some("7d".parse::<Since>().expect("valid window")),
+        "30" => Some("30d".parse::<Since>().expect("valid window")),
+        "90" => Some("90d".parse::<Since>().expect("valid window")),
         "all" => None,
         "custom" => {
             let value: String = input("Since (YYYY-MM-DD)")
@@ -316,7 +303,9 @@ fn step_history(path: &Path, doc: &mut ConfigDocument) -> Result<()> {
                         .map_err(|_| "expected a date like 2026-11-01".to_owned())
                 })
                 .interact()?;
-            chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok()
+            chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+                .ok()
+                .map(Since::Date)
         }
         _ => unreachable!("the select only returns declared choices"),
     };
@@ -326,10 +315,10 @@ fn step_history(path: &Path, doc: &mut ConfigDocument) -> Result<()> {
     }
 
     match selected {
-        Some(date) => {
-            doc.set_string(&["receipts", "since"], &date.to_string())?;
+        Some(window) => {
+            doc.set_string(&["receipts", "since"], &window.to_string())?;
             doc.save()?;
-            log::success(format!("fetching mail since {date}"))?;
+            log::success(format!("fetching mail since {window}"))?;
         }
         None => {
             doc.remove(&["receipts", "since"])?;

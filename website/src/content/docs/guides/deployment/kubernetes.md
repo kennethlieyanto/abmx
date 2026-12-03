@@ -35,7 +35,7 @@ timeout_secs = 300
 
 [receipts]
 prefix = "receipt/"
-since = 2026-11-01
+since = "45d"
 
 [receipts.accounts]
 "example.card_debit" = "<actual account uuid>"

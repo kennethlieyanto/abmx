@@ -34,7 +34,7 @@ with `[statements.passwords]` (below) rather than prompted for by setup.
 [statements]
 enabled = true
 prefix = "financial_statements/"
-since  = 2026-01-01
+since  = "120d"
 ignore = ["example.portfolio_summary"]   # not a ledger
 
 [statements.accounts]

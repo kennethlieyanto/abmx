@@ -59,7 +59,9 @@ fn labels_round_trip_and_encode_the_parser_id() {
     assert_eq!(config.receipts.prefix, "receipt/");
     assert_eq!(
         config.receipts.since,
-        chrono::NaiveDate::from_ymd_opt(2026, 11, 10)
+        Some(abmx_gmail::Since::Date(
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()
+        ))
     );
 
     let accounts = config.account_map();
@@ -372,4 +374,29 @@ credentials_file = "gmail-client.json"
     let error = format!("{:#}", config.gmail_credentials(dir.path()).unwrap_err());
     assert!(error.contains("gmail-client.json"), "got: {error}");
     assert!(error.contains("no client_id"), "got: {error}");
+}
+
+#[test]
+fn relative_history_windows_are_supported_for_both_sources() {
+    let config: Config = toml::from_str(
+        r#"
+[receipts]
+prefix = "receipt/"
+since = "45d"
+
+[statements]
+prefix = "financial_statements/"
+since = "-120d"
+"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        config.receipts.since.map(|since| since.query_term()),
+        Some("newer_than:45d".to_owned())
+    );
+    assert_eq!(
+        config.statements.since.map(|since| since.query_term()),
+        Some("newer_than:120d".to_owned())
+    );
 }

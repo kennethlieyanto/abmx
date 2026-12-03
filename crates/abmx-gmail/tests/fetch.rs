@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use abmx_core::{FetchRequest, Fetcher};
 use abmx_gmail::auth::{Credentials, TokenStore};
-use abmx_gmail::{GmailConfig, GmailFetcher};
+use abmx_gmail::{GmailConfig, GmailFetcher, Since};
 use abmx_testkit::{MockServer, Response};
 use base64::Engine;
 
@@ -20,7 +20,7 @@ fn fetcher(server: &MockServer, dir: &std::path::Path) -> GmailFetcher {
 fn fetcher_with_since(
     server: &MockServer,
     dir: &std::path::Path,
-    since: Option<chrono::NaiveDate>,
+    since: Option<Since>,
 ) -> GmailFetcher {
     let store = TokenStore::new(dir.join("credentials.json"));
     store
@@ -125,7 +125,7 @@ fn since_adds_an_after_filter_to_the_query() {
     config.base_url = format!("{}/gmail/v1", server.url());
     config.token_url = format!("{}/token", server.url());
     config.prefix = "abmx:".to_owned();
-    config.since = Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
+    config.since = Some("2026-11-01".parse().unwrap());
     let fetcher = GmailFetcher::new(config).unwrap();
 
     fetcher
@@ -140,6 +140,35 @@ fn since_adds_an_after_filter_to_the_query() {
     // Gmail's `after:` is exclusive, so the fetcher subtracts a day.
     assert!(
         list.query.contains("after%3A2026%2F10%2F31"),
+        "query was {}",
+        list.query
+    );
+}
+
+#[test]
+fn relative_since_uses_newer_than() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start();
+    token_route(&server);
+    labels_route(&server);
+    server.route(
+        "GET",
+        "/gmail/v1/users/me/messages",
+        vec![Response::json(r#"{"messages":[]}"#)],
+    );
+
+    let fetcher = fetcher_with_since(&server, dir.path(), Some("45d".parse().unwrap()));
+    fetcher
+        .fetch(FetchRequest::new(&["abmx:test".to_owned()]))
+        .unwrap();
+
+    let list = server
+        .requests()
+        .into_iter()
+        .find(|request| request.path_only() == "/gmail/v1/users/me/messages")
+        .expect("messages.list was called");
+    assert!(
+        list.query.contains("newer_than%3A45d"),
         "query was {}",
         list.query
     );
@@ -318,11 +347,7 @@ fn sampling_ignores_the_sync_window() {
         vec![Response::json(r#"{"messages":[{"id":"m1"}]}"#)],
     );
 
-    let fetcher = fetcher_with_since(
-        &server,
-        dir.path(),
-        Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()),
-    );
+    let fetcher = fetcher_with_since(&server, dir.path(), Some("2026-11-01".parse().unwrap()));
     let samples = fetcher.sample_label("abmx:test", 5).unwrap();
     assert_eq!(samples.len(), 1);
 

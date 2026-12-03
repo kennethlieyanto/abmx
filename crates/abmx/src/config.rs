@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use abmx_actual::{ActualConfig, ActualSink, ClearedPolicy, NotesConfig};
 use abmx_core::{AccountMap, Sink};
 use abmx_file::FileSink;
-use abmx_gmail::{GmailConfig, GmailFetcher, TokenStore};
+use abmx_gmail::{GmailConfig, GmailFetcher, Since, TokenStore};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
@@ -33,9 +33,10 @@ pub struct ReceiptsSection {
     pub enabled: bool,
     /// Literal (case-insensitive) label prefix. The remainder must be a parser id.
     pub prefix: String,
-    /// Ignore mail received before this date.
+    /// Only import mail inside this history window: an absolute date or a
+    /// relative window such as `30d`.
     #[serde(default, deserialize_with = "deserialize_since")]
-    pub since: Option<chrono::NaiveDate>,
+    pub since: Option<Since>,
     /// Parser id → sink account id. This is the only definition of "managed":
     /// labels without an entry are not fetched.
     #[serde(default)]
@@ -73,9 +74,10 @@ pub struct StatementsSection {
     /// Literal (case-insensitive) label prefix. The remainder is the parser id.
     #[serde(default = "default_statements_prefix")]
     pub prefix: String,
-    /// Ignore statements received before this date.
+    /// Only import statements inside this history window: an absolute date or
+    /// a relative window such as `120d`.
     #[serde(default, deserialize_with = "deserialize_since")]
-    pub since: Option<chrono::NaiveDate>,
+    pub since: Option<Since>,
     /// Parser id (or `parser:section`) -> sink account id.
     #[serde(default)]
     pub accounts: BTreeMap<String, String>,
@@ -146,10 +148,9 @@ pub struct PasswordRef {
     pub env: Option<String>,
 }
 
-/// Accept both a TOML date (`since = 2026-11-10`) and a string.
-fn deserialize_since<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<chrono::NaiveDate>, D::Error>
+/// Accept a TOML date (`since = 2026-11-10`), an absolute string, or a relative
+/// window such as `30d`.
+fn deserialize_since<'de, D>(deserializer: D) -> std::result::Result<Option<Since>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -158,19 +159,19 @@ where
     let value = Option::<toml::Value>::deserialize(deserializer)?;
     match value {
         None => Ok(None),
-        Some(toml::Value::String(text)) => chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d")
-            .map(Some)
-            .map_err(D::Error::custom),
+        Some(toml::Value::String(text)) => {
+            text.parse::<Since>().map(Some).map_err(D::Error::custom)
+        }
         Some(toml::Value::Datetime(datetime)) => {
             let date = datetime
                 .date
                 .ok_or_else(|| D::Error::custom("`since` must include a date"))?;
             chrono::NaiveDate::from_ymd_opt(date.year as i32, date.month as u32, date.day as u32)
-                .map(Some)
+                .map(|date| Some(Since::Date(date)))
                 .ok_or_else(|| D::Error::custom("invalid `since` date"))
         }
         Some(other) => Err(D::Error::custom(format!(
-            "`since` must be a date like 2026-11-10, got {other}"
+            "`since` must be a date like 2026-11-10 or a window like 30d, got {other}"
         ))),
     }
 }
@@ -724,7 +725,7 @@ impl Config {
         &self,
         base: &Path,
         prefix: &str,
-        since: Option<chrono::NaiveDate>,
+        since: Option<Since>,
     ) -> Result<GmailFetcher> {
         let Some(gmail) = &self.fetch.gmail else {
             bail!("no fetcher configured: add [fetch.gmail] or use --from-dir");

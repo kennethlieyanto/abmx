@@ -9,9 +9,12 @@ pub mod client;
 pub mod sample;
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use abmx_core::{FetchBatch, FetchRequest, Fetcher, MessageKey, RawMessage};
+use chrono::{Duration, NaiveDate};
 
 pub use auth::{
     authorize, authorize_auto, authorize_manual, revoke_refresh_token, Credentials, OAuthConfig,
@@ -22,6 +25,113 @@ pub use sample::SampleMessage;
 
 pub const DEFAULT_BASE_URL: &str = "https://gmail.googleapis.com/gmail/v1";
 pub const DEFAULT_USER: &str = "me";
+
+/// How far back a sync should look.
+///
+/// An absolute date is useful for a one-off backfill. A relative age is
+/// evaluated by Gmail on every run, so the window stays bounded as the mailbox
+/// grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Since {
+    Date(NaiveDate),
+    Age { count: u64, unit: AgeUnit },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgeUnit {
+    Days,
+    Weeks,
+    Months,
+    Years,
+}
+
+impl AgeUnit {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Days => "d",
+            Self::Weeks => "w",
+            Self::Months => "m",
+            Self::Years => "y",
+        }
+    }
+}
+
+impl Since {
+    /// The Gmail search term that implements this window.
+    pub fn query_term(self) -> String {
+        match self {
+            Self::Date(date) => {
+                // Gmail's `after:` is exclusive; subtract a day so the date
+                // the user typed is included.
+                let after = date - Duration::days(1);
+                format!("after:{}", after.format("%Y/%m/%d"))
+            }
+            Self::Age { count, unit } => match unit {
+                AgeUnit::Weeks => format!("newer_than:{}d", count.saturating_mul(7)),
+                AgeUnit::Days | AgeUnit::Months | AgeUnit::Years => {
+                    format!("newer_than:{count}{}", unit.suffix())
+                }
+            },
+        }
+    }
+}
+
+impl fmt::Display for Since {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Date(date) => write!(formatter, "{date}"),
+            Self::Age { count, unit } => write!(formatter, "{count}{}", unit.suffix()),
+        }
+    }
+}
+
+impl FromStr for Since {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+            return Ok(Self::Date(date));
+        }
+
+        // `-30d` reads naturally as "30 days ago"; `since` already implies the
+        // direction, so the sign is accepted and normalised away.
+        let text = text.strip_prefix('-').unwrap_or(text);
+        let mut characters = text.chars();
+        let unit = characters
+            .next_back()
+            .ok_or_else(|| "a history window cannot be empty".to_owned())?;
+        let number = characters.as_str();
+        if number.is_empty() {
+            return Err(format!(
+                "`{text}` is not a history window; use a date like 2026-11-10 or a window like 30d"
+            ));
+        }
+
+        let count: u64 = number.parse().map_err(|_| {
+            format!(
+                "`{text}` is not a history window; use a date like 2026-11-10 or a window like 30d"
+            )
+        })?;
+        if count == 0 {
+            return Err("a history window must be longer than zero".to_owned());
+        }
+
+        let unit = match unit.to_ascii_lowercase() {
+            'd' => AgeUnit::Days,
+            'w' => AgeUnit::Weeks,
+            'm' => AgeUnit::Months,
+            'y' => AgeUnit::Years,
+            other => {
+                return Err(format!(
+                    "unknown history window unit `{other}`; use d, w, m, or y"
+                ));
+            }
+        };
+
+        Ok(Self::Age { count, unit })
+    }
+}
 
 /// Everything the fetcher needs. Built from `abmx.toml` by the CLI.
 #[derive(Debug, Clone)]
@@ -35,8 +145,8 @@ pub struct GmailConfig {
     pub token_path: PathBuf,
     /// Labels under this prefix belong to abmx; the remainder is the parser id.
     pub prefix: String,
-    /// Ignore mail received before this date.
-    pub since: Option<chrono::NaiveDate>,
+    /// Ignore mail outside this history window.
+    pub since: Option<Since>,
     /// Hard cap. Exceeding it is an error, never a silent truncation.
     pub max_messages: usize,
 }
@@ -60,7 +170,7 @@ impl GmailConfig {
 pub struct GmailFetcher {
     client: GmailClient,
     prefix: String,
-    since: Option<chrono::NaiveDate>,
+    since: Option<Since>,
     max_messages: usize,
 }
 
@@ -116,10 +226,8 @@ impl GmailFetcher {
     pub fn message_ids(&self, label_id: &str) -> Result<Vec<String>, GmailError> {
         let mut query = "-in:spam -in:trash".to_owned();
         if let Some(since) = self.since {
-            // Gmail's `after:` is exclusive; subtract a day so `since` includes
-            // the day the user typed.
-            let after = since - chrono::Duration::days(1);
-            query.push_str(&format!(" after:{}", after.format("%Y/%m/%d")));
+            query.push(' ');
+            query.push_str(&since.query_term());
         }
 
         let mut ids = Vec::new();
@@ -271,5 +379,47 @@ impl Fetcher for GmailFetcher {
 impl From<GmailError> for abmx_core::Error {
     fn from(error: GmailError) -> Self {
         abmx_core::Error::Fetch(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgeUnit, Since};
+
+    #[test]
+    fn relative_windows_use_gmail_newer_than() {
+        let since: Since = "45d".parse().unwrap();
+        assert_eq!(since.query_term(), "newer_than:45d");
+        assert_eq!(since.to_string(), "45d");
+
+        let since: Since = "-120d".parse().unwrap();
+        assert_eq!(since.query_term(), "newer_than:120d");
+
+        let since: Since = "4w".parse().unwrap();
+        assert_eq!(since.query_term(), "newer_than:28d");
+
+        let since: Since = "6m".parse().unwrap();
+        assert_eq!(since.query_term(), "newer_than:6m");
+        assert_eq!(
+            since,
+            Since::Age {
+                count: 6,
+                unit: AgeUnit::Months
+            }
+        );
+    }
+
+    #[test]
+    fn absolute_dates_keep_the_inclusive_after_term() {
+        let since: Since = "2026-10-19".parse().unwrap();
+        assert_eq!(since.query_term(), "after:2026/10/18");
+        assert_eq!(since.to_string(), "2026-10-19");
+    }
+
+    #[test]
+    fn invalid_windows_are_rejected() {
+        for value in ["", "0d", "30", "abc", "30z", "-0d"] {
+            assert!(value.parse::<Since>().is_err(), "{value}");
+        }
     }
 }

@@ -8,7 +8,7 @@
 //!   2  at least one document failed to parse or verify
 //!   1  the tool itself failed
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use abmx::config::Config;
@@ -703,6 +703,10 @@ pub fn sync(
     // document key -> row ids, so a document is only recorded as delivered
     // when every row it produced was written.
     let mut documents: Vec<(String, Vec<String>)> = Vec::new();
+    // parent message key -> every PDF attachment key in that message. The
+    // parent is marked only when all of its attachments are delivered, so the
+    // next Gmail fetch can skip the message before downloading its PDFs again.
+    let mut message_attachments: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for message in &batch.messages {
         let Some(parser_id) = config.statements.parser_id(&message.label) else {
@@ -739,8 +743,11 @@ pub fn sync(
             continue;
         }
 
+        let parent = message.key.to_string();
+        let mut attachment_keys = Vec::with_capacity(pdfs.len());
         for (index, attachment) in pdfs.iter().enumerate() {
             let key = format!("{}#att:{index}", message.key);
+            attachment_keys.push(key.clone());
             if seen.contains(&key) {
                 plan.stats.skipped += 1;
                 continue;
@@ -770,6 +777,7 @@ pub fn sync(
                 }
             }
         }
+        message_attachments.insert(parent, attachment_keys);
     }
 
     let sink = config.build_statement_sink(&base)?;
@@ -863,12 +871,23 @@ pub fn sync(
             .iter()
             .filter_map(|error| error.tx_id.as_deref())
             .collect();
+        let mut delivered: HashSet<String> = HashSet::new();
         for (key, ids) in documents {
             if ids.iter().any(|id| failed.contains(id.as_str())) {
                 continue;
             }
             let tx_id = ids.first().map(String::as_str).unwrap_or("");
             state.mark_seen(&key, sink.name(), tx_id, "imported_statement")?;
+            delivered.insert(key);
+        }
+
+        // Once every PDF in a message is delivered, record the parent message
+        // itself. The Gmail fetcher's skip set is keyed by message, so this is
+        // what stops the PDFs being downloaded again on every run.
+        for (parent, keys) in message_attachments {
+            if all_attachments_delivered(&keys, &seen, &delivered) {
+                state.mark_seen(&parent, sink.name(), "", "imported_statement")?;
+            }
         }
     }
 
@@ -1001,6 +1020,17 @@ fn import(
     } else {
         0
     })
+}
+
+/// A message is fully delivered only when every attachment was already in the
+/// state file or was written by this run.
+fn all_attachments_delivered(
+    keys: &[String],
+    previously_seen: &HashSet<String>,
+    delivered_now: &HashSet<String>,
+) -> bool {
+    keys.iter()
+        .all(|key| previously_seen.contains(key) || delivered_now.contains(key))
 }
 
 /// Turn parsed transactions into planned rows, resolving each section's account.
@@ -1208,8 +1238,9 @@ fn collect_pdfs(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{infer_parser_id, select_sample_targets};
+    use super::{all_attachments_delivered, infer_parser_id, select_sample_targets};
     use abmx::config::Config;
+    use std::collections::HashSet;
     use std::path::Path;
 
     #[test]
@@ -1252,6 +1283,26 @@ ignore = ["pluang.portfolio_summary", "bca.rdn_estatement"]
             "financial_statements/pluang.portfolio_summary".to_owned(),
             "financial_statements/bca.rdn_estatement".to_owned(),
         ]
+    }
+
+    #[test]
+    fn a_message_is_delivered_only_when_every_attachment_is() {
+        let seen: HashSet<String> = ["gmail:1#att:0".to_owned()].into_iter().collect();
+        let delivered: HashSet<String> = ["gmail:1#att:1".to_owned()].into_iter().collect();
+        assert!(all_attachments_delivered(
+            &["gmail:1#att:0".to_owned(), "gmail:1#att:1".to_owned()],
+            &seen,
+            &delivered,
+        ));
+        assert!(!all_attachments_delivered(
+            &[
+                "gmail:1#att:0".to_owned(),
+                "gmail:1#att:1".to_owned(),
+                "gmail:1#att:2".to_owned(),
+            ],
+            &seen,
+            &delivered,
+        ));
     }
 
     #[test]

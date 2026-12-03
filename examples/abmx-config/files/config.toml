@@ -16,7 +16,7 @@ cleared = "never"
 
 [receipts]
 prefix = "receipt/"
-since = 2026-11-01
+since = "45d"
 
 [receipts.accounts]
 # One entry per parser id you want to import. Find account UUIDs with

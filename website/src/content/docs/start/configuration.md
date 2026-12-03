@@ -28,7 +28,7 @@ cleared = "never"
 [receipts]
 enabled = true               # false pauses receipts, keeping the mappings
 prefix = "receipt/"          # literal, case-insensitive
-since  = 2026-11-01          # history window; omit to scan everything
+since  = "45d"               # history window; omit to scan everything
 
 [receipts.accounts]                 # parser id -> Actual account uuid
 "example.card_debit"       = "<actual account uuid>"
@@ -64,8 +64,10 @@ be a single parser id; dots are conventional, not required
   the prefix with no entry is unmanaged and left alone by `sync`; `abmx status`
   reports it as a failure until it is mapped or ignored.
 - `[receipts].ignore` records an explicit no from `abmx setup`.
-- `[receipts].since` adds Gmail's `after:` filter. Without it, every labelled
-  message is considered on every run.
+- `[receipts].since` accepts an absolute date (`2026-11-01`) or a relative
+  window (`45d`, `12w`, `6m`, `1y`). A relative window becomes Gmail's
+  `newer_than:` term and is evaluated on every run; an absolute date becomes
+  `after:`. Without it, every labelled message is considered on every run.
 - `abmx samples` deliberately ignores `since`, so authoring evidence is never
   starved by the import window.
 

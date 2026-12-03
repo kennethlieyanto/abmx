@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/kennethlieyanto/abmx/compare/v0.2.0...v0.3.0) (2026-12-03)
+
+
+### Features
+
+* relative since windows and statement message skip ([8b93d56](https://github.com/kennethlieyanto/abmx/commit/8b93d56d121bc1847ecd197db8fdad84d9475fb3))
+
 ## [0.2.0](https://github.com/kennethlieyanto/abmx/compare/v0.1.0...v0.2.0) (2026-11-30)
 
 
